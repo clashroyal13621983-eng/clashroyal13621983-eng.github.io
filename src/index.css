@@ -1,0 +1,277 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --app-font-fa: "Vazirmatn", system-ui, sans-serif;
+  --app-font-en: "Vazirmatn", system-ui, sans-serif;
+}
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    max-width: 100%;
+    overflow-x: hidden;
+    overflow-x: clip;
+  }
+
+  html,
+  body {
+    font-family: "Vazirmatn", var(--app-font-fa), system-ui, -apple-system, sans-serif;
+  }
+
+  .font-brand {
+    font-family: "Orbitron", "Outfit", system-ui, sans-serif;
+  }
+
+  .font-brand-orbitron {
+    font-family: "Orbitron", "Outfit", system-ui, sans-serif;
+  }
+
+  .font-brand-bebas {
+    font-family: "Bebas Neue", "Outfit", system-ui, sans-serif;
+  }
+
+  .font-brand-black-ops {
+    font-family: "Black Ops One", "Outfit", system-ui, sans-serif;
+  }
+
+  .font-brand-audiowide {
+    font-family: "Audiowide", "Outfit", system-ui, sans-serif;
+  }
+
+  .font-brand-cinzel {
+    font-family: "Cinzel", serif;
+  }
+
+  .font-digits {
+    font-family: "Vazirmatn", system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+
+  .font-card-fa {
+    font-family: "Vazirmatn", var(--app-font-fa), system-ui, sans-serif;
+  }
+
+  .font-card-en {
+    font-family: "Vazirmatn", system-ui, sans-serif;
+    letter-spacing: 0.03em;
+  }
+
+  .font-card-digits {
+    font-family: "Vazirmatn", system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    direction: ltr;
+    unicode-bidi: isolate;
+  }
+}
+
+.glass-card-surface {
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  box-shadow:
+    0 14px 36px -6px rgba(0, 0, 0, 0.34),
+    0 4px 14px -2px rgba(0, 0, 0, 0.18);
+}
+
+/* Responsive Console Grid: strict 1-column stacked on mobile, 2 on tablet, 4 on desktop */
+.console-cards-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.625rem;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.console-card-item {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+@media (min-width: 768px) {
+  .console-cards-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.875rem;
+  }
+}
+
+@media (min-width: 1280px) {
+  .console-cards-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@keyframes alarmBlink {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.28;
+    transform: scale(0.985);
+  }
+}
+
+@keyframes consoleGlowPulse {
+  0%, 100% {
+    box-shadow:
+      0 14px 32px -12px rgba(0, 0, 0, 0.72),
+      0 0 22px -2px var(--card-glow-color, rgba(16, 185, 129, 0.42)),
+      0 0 46px -8px var(--card-glow-soft, rgba(16, 185, 129, 0.2));
+  }
+  50% {
+    box-shadow:
+      0 18px 38px -12px rgba(0, 0, 0, 0.78),
+      0 0 32px 2px var(--card-glow-color, rgba(16, 185, 129, 0.55)),
+      0 0 60px -4px var(--card-glow-soft, rgba(16, 185, 129, 0.28));
+  }
+}
+
+.animate-alarm-blink {
+  animation: alarmBlink 0.9s ease-in-out infinite;
+}
+
+@keyframes startButtonPulse {
+  0% {
+    transform: scale(0.95);
+    filter: brightness(1.18);
+  }
+  50% {
+    transform: scale(1.015);
+    filter: brightness(1.08);
+  }
+  100% {
+    transform: scale(1);
+    filter: brightness(1);
+  }
+}
+
+.animate-start-click {
+  animation: startButtonPulse 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.console-card-glow {
+  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 360ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 240ms ease-out,
+    background-color 240ms ease-out,
+    filter 320ms ease-out;
+  will-change: transform, box-shadow;
+}
+
+@keyframes consoleStartAura {
+  0% {
+    box-shadow: 0 0 0 0 var(--card-glow-color, rgba(16, 185, 129, 0.65));
+  }
+  65% {
+    box-shadow: 0 0 0 12px rgba(16, 185, 129, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0);
+  }
+}
+
+.animate-start-aura {
+  animation: consoleStartAura 650ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (hover: hover) and (min-width: 768px) {
+  .console-card-glow:hover {
+    transform: translateY(-4px);
+    animation: consoleGlowPulse 2.4s ease-in-out infinite;
+  }
+}
+
+@media (max-width: 639px) {
+  .console-card-item input,
+  .console-card-item select,
+  .console-card-item button {
+    max-width: 100%;
+    min-width: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-alarm-blink,
+  .animate-start-click,
+  .animate-start-aura,
+  .console-card-glow:hover {
+    animation: none;
+    transform: none;
+  }
+}
+
+/* Lite Mode: optimized for low-end phones & weak PCs (no blur/glow/GPU compositing overhead) */
+html.lite-mode *,
+html.lite-mode *::before,
+html.lite-mode *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+html.lite-mode .glass-card-surface {
+  background-color: #ffffff !important;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08) !important;
+}
+
+html.lite-mode.dark .glass-card-surface {
+  background-color: #0d1520 !important;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35) !important;
+}
+
+html.lite-mode header {
+  background-color: #f8fafc !important;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08) !important;
+}
+
+html.lite-mode.dark header {
+  background-color: #080d14 !important;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45) !important;
+}
+
+html.lite-mode .console-card-glow {
+  will-change: auto;
+}
+
+html.lite-mode .console-card-glow:hover,
+html.lite-mode .animate-start-click,
+html.lite-mode .animate-start-aura {
+  animation: none !important;
+  transform: none !important;
+}
+
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+  #mrfifa-printable-receipt,
+  #mrfifa-printable-receipt * {
+    visibility: visible !important;
+  }
+  #mrfifa-printable-receipt {
+    position: fixed !important;
+    inset: 0 !important;
+    width: 100% !important;
+    max-width: 80mm !important;
+    margin: 0 auto !important;
+    padding: 12px !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    box-shadow: none !important;
+    border: 1px solid #cbd5e1 !important;
+    z-index: 99999 !important;
+  }
+}

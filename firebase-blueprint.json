@@ -1,0 +1,873 @@
+{
+  "entities": {
+    "ShopSettings": {
+      "title": "ShopSettings",
+      "description": "Hourly console pricing rates, daily console overhead cost, POS terminal configuration, alarm sound settings, and UI color theme for mrfifa.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Authenticated shop owner UID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "rate2Controllers": {
+          "type": "number",
+          "description": "Hourly rate in Toman for 1 and 2 controllers."
+        },
+        "rate3Controllers": {
+          "type": "number",
+          "description": "Hourly rate in Toman for 3 controllers."
+        },
+        "rate4Controllers": {
+          "type": "number",
+          "description": "Hourly rate in Toman for 4 controllers."
+        },
+        "dailyCostPerConsole": {
+          "type": "number",
+          "description": "Daily fixed overhead cost per console in Toman for net profit calculation."
+        },
+        "posMode": {
+          "type": "string",
+          "enum": ["manual", "local-bridge", "web-serial"],
+          "maxLength": 32
+        },
+        "posEndpoint": {
+          "type": "string",
+          "description": "Local PC-POS bridge HTTP/WebSocket endpoint.",
+          "maxLength": 200
+        },
+        "soundEnabled": {
+          "type": "boolean",
+          "description": "Whether end-of-time alarm chime is enabled."
+        },
+        "themeColor": {
+          "type": "string",
+          "description": "Hex accent color chosen by the shop owner.",
+          "maxLength": 16
+        },
+        "surfaceTheme": {
+          "type": "string",
+          "enum": ["slate", "obsidian", "graphite", "emerald-dark", "crimson-dark"],
+          "maxLength": 24
+        },
+        "backgroundId": {
+          "type": "string",
+          "enum": [
+            "solid-color",
+            "custom-image",
+            "arena-live",
+            "neon-fifa-pitch",
+            "gaming-lounge-vip",
+            "trophy-cup-stage",
+            "controller-closeup",
+            "night-arena-crowd",
+            "dark-industrial-lounge",
+            "ucl-stadium",
+            "ps5-lounge",
+            "fifa-pitch",
+            "esports-stage",
+            "lounge-dark",
+            "console-duo"
+          ],
+          "maxLength": 32
+        },
+        "bgColor": {
+          "type": "string",
+          "description": "Custom hex background color selected manually by the shop owner.",
+          "maxLength": 16
+        },
+        "brandColor": {
+          "type": "string",
+          "description": "Custom color for the mrfifa header title.",
+          "maxLength": 16
+        },
+        "brandFont": {
+          "type": "string",
+          "enum": ["orbitron", "bebas", "black-ops", "audiowide", "cinzel"],
+          "maxLength": 24
+        },
+        "brandSize": {
+          "type": "string",
+          "enum": ["sm", "md", "lg", "xl"],
+          "maxLength": 8
+        },
+        "uiFontFa": {
+          "type": "string",
+          "enum": [
+            "rubik",
+            "vazirmatn",
+            "readex",
+            "baloo",
+            "lalezar",
+            "el-messiri",
+            "cairo",
+            "ibm-plex-ar",
+            "markazi",
+            "noto-kufi"
+          ],
+          "maxLength": 24
+        },
+        "uiFontEn": {
+          "type": "string",
+          "enum": [
+            "oxanium",
+            "exo2",
+            "chakra",
+            "orbitron",
+            "teko",
+            "russo",
+            "rajdhani",
+            "saira",
+            "jetbrains",
+            "space-mono"
+          ],
+          "maxLength": 24
+        },
+        "overtimeRatePerHour": {
+          "type": "number",
+          "description": "Hourly rate in Toman for overtime after scheduled end time (0 uses standard rate)."
+        },
+        "extraRoundPrice": {
+          "type": "number",
+          "description": "Fixed fee in Toman per extra overtime round/match (دست وقت اضافه)."
+        },
+        "coPlayerRatePerHour": {
+          "type": "number",
+          "description": "Hourly rate in Toman for an independent second/co-player (0 falls back to incremental rate)."
+        },
+        "roundingStep": {
+          "type": "number",
+          "description": "Step in Toman (1000, 5000, or 10000) used when rounding console amounts up or down."
+        },
+        "coOwnerEmail": {
+          "type": "string",
+          "description": "Optional verified Google email allowed to sync with this shop workspace from a second device.",
+          "maxLength": 120
+        },
+        "tamperAlertsEnabled": {
+          "type": "boolean",
+          "description": "Whether real-time cross-device change/tamper alerts are enabled."
+        },
+        "colorMode": {
+          "type": "string",
+          "enum": ["dark", "light"],
+          "maxLength": 16,
+          "description": "UI color theme mode (dark or light)."
+        },
+        "statsPinHash": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional SHA-256 hash of the 4-6 digit PIN protecting daily revenue stats."
+        },
+        "loyaltyHoursTarget": {
+          "type": "number",
+          "description": "Played hours required for a regular customer to earn 1 free gaming hour (default 10)."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last settings update."
+        }
+      },
+      "required": [
+        "ownerId",
+        "rate2Controllers",
+        "rate3Controllers",
+        "rate4Controllers",
+        "dailyCostPerConsole",
+        "posMode",
+        "posEndpoint",
+        "soundEnabled",
+        "themeColor",
+        "surfaceTheme",
+        "backgroundId",
+        "brandColor",
+        "brandFont",
+        "brandSize",
+        "uiFontFa",
+        "uiFontEn",
+        "overtimeRatePerHour",
+        "roundingStep",
+        "coOwnerEmail",
+        "tamperAlertsEnabled",
+        "colorMode",
+        "updatedAt"
+      ]
+    },
+    "ActiveStation": {
+      "title": "ActiveStation",
+      "description": "Live state of one of the 4 gaming consoles (1 to 4).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stationNumber": {
+          "type": "number",
+          "description": "Console index from 1 to 4."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["idle", "running", "alarm"],
+          "maxLength": 16
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["timed", "open"],
+          "maxLength": 16
+        },
+        "controllers": {
+          "type": "number",
+          "description": "Controller count: 1, 2, 3, or 4."
+        },
+        "startTimeMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when the session started."
+        },
+        "targetEndTimeMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when timed session ends, or 0 for open time."
+        },
+        "durationMinutes": {
+          "type": "number",
+          "description": "Planned duration in minutes, or 0 for open time."
+        },
+        "isPaused": {
+          "type": "boolean",
+          "description": "Whether the active session timer is currently paused."
+        },
+        "pausedAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when paused, or 0."
+        },
+        "accumulatedPausedMs": {
+          "type": "number",
+          "description": "Total accumulated pause duration in milliseconds."
+        },
+        "alarmSound": {
+          "type": "string",
+          "enum": [
+            "whistle",
+            "stadium",
+            "champions",
+            "bell",
+            "arcade",
+            "gong",
+            "siren",
+            "goal",
+            "chime",
+            "sonar"
+          ],
+          "maxLength": 24
+        },
+        "customerName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "roundingMode": {
+          "type": "string",
+          "enum": ["none", "up", "down"],
+          "maxLength": 8
+        },
+        "buffetAmount": {
+          "type": "number",
+          "description": "Attached buffet order total in Toman to include in the station's checkout bill."
+        },
+        "buffetSummary": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "extraRounds": {
+          "type": "number",
+          "description": "Count of extra overtime rounds/matches added to this station's bill."
+        },
+        "coPlayer": {
+          "type": "object",
+          "description": "Independent timer and status for the second/co-player on this station.",
+          "properties": {
+            "status": { "type": "string", "enum": ["idle", "running", "alarm"], "maxLength": 16 },
+            "mode": { "type": "string", "enum": ["timed", "open"], "maxLength": 16 },
+            "startTimeMs": { "type": "number" },
+            "targetEndTimeMs": { "type": "number" },
+            "durationMinutes": { "type": "number" },
+            "isPaused": { "type": "boolean" },
+            "pausedAtMs": { "type": "number" },
+            "accumulatedPausedMs": { "type": "number" },
+            "customerName": { "type": "string", "maxLength": 80 }
+          }
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "stationNumber",
+        "status",
+        "mode",
+        "controllers",
+        "startTimeMs",
+        "targetEndTimeMs",
+        "durationMinutes",
+        "isPaused",
+        "pausedAtMs",
+        "accumulatedPausedMs",
+        "alarmSound",
+        "customerName",
+        "roundingMode",
+        "updatedAt"
+      ]
+    },
+    "TransactionRecord": {
+      "title": "TransactionRecord",
+      "description": "Completed checkout record (cash or POS card) for a gaming session or debt settlement.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stationNumber": {
+          "type": "number",
+          "description": "Console 1..4, or 0 for standalone debt settlement."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["session", "debt_payment", "buffet", "coffee"],
+          "maxLength": 24
+        },
+        "controllers": {
+          "type": "number"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["timed", "open", "debt", "buffet", "coffee"],
+          "maxLength": 16
+        },
+        "startTimeMs": {
+          "type": "number"
+        },
+        "endTimeMs": {
+          "type": "number"
+        },
+        "durationSeconds": {
+          "type": "number"
+        },
+        "amount": {
+          "type": "number"
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["cash", "pos", "card_to_card"],
+          "maxLength": 16
+        },
+        "posRef": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "jalaliDate": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$"
+        },
+        "jalaliMonth": {
+          "type": "string",
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}/[0-9]{2}$"
+        },
+        "jalaliTime": {
+          "type": "string",
+          "maxLength": 12,
+          "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "stationNumber",
+        "type",
+        "controllers",
+        "mode",
+        "startTimeMs",
+        "endTimeMs",
+        "durationSeconds",
+        "amount",
+        "paymentMethod",
+        "posRef",
+        "jalaliDate",
+        "jalaliMonth",
+        "jalaliTime",
+        "note",
+        "createdAt"
+      ]
+    },
+    "DebtorRecord": {
+      "title": "DebtorRecord",
+      "description": "Shop debtor entry containing name, phone number, debt amount, and Shamsi date/time.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "firstName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "lastName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 20
+        },
+        "amount": {
+          "type": "number"
+        },
+        "originalAmount": {
+          "type": "number"
+        },
+        "stationNumber": {
+          "type": "number"
+        },
+        "jalaliDate": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$"
+        },
+        "jalaliTime": {
+          "type": "string",
+          "maxLength": 12,
+          "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["unpaid", "partial", "paid"],
+          "maxLength": 16
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 150
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "firstName",
+        "lastName",
+        "phone",
+        "amount",
+        "originalAmount",
+        "stationNumber",
+        "jalaliDate",
+        "jalaliTime",
+        "status",
+        "note",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ActivityAlert": {
+      "title": "ActivityAlert",
+      "description": "Real-time tamper and modification alert logged whenever a console timer, controller count, session, or shop setting is changed.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "deviceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "deviceLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60
+        },
+        "stationNumber": {
+          "type": "number",
+          "description": "Modified console (1..4), or 0 for global settings/finance/debtors."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["time", "controllers", "session", "rounding", "settings", "debtor", "transaction", "buffet", "coffee", "waitlist", "customer", "expense", "shift", "tournament", "credit"],
+          "maxLength": 24
+        },
+        "actionTitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "details": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "jalaliDate": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$"
+        },
+        "jalaliTime": {
+          "type": "string",
+          "maxLength": 12,
+          "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$"
+        },
+        "createdAtMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "deviceId",
+        "deviceLabel",
+        "stationNumber",
+        "category",
+        "actionTitle",
+        "details",
+        "jalaliDate",
+        "jalaliTime",
+        "createdAtMs",
+        "createdAt"
+      ]
+    },
+    "CoffeeOrder": {
+      "title": "CoffeeOrder",
+      "description": "Separate coffee bar order queued for preparation and optional coffee machine integration.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "stationNumber": {
+          "type": "number",
+          "description": "Console 1..4, or 0 for walk-in counter order."
+        },
+        "customerName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "itemsSummary": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "totalAmount": {
+          "type": "number"
+        },
+        "status": {
+          "type": "string",
+          "enum": ["queued", "preparing", "ready", "delivered"],
+          "maxLength": 16
+        },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["paid_cash", "paid_pos", "paid_card_to_card", "added_to_station", "unpaid"],
+          "maxLength": 24
+        },
+        "jalaliDate": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$"
+        },
+        "jalaliTime": {
+          "type": "string",
+          "maxLength": 12,
+          "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$"
+        },
+        "note": {
+          "type": "string",
+          "maxLength": 150
+        },
+        "createdAtMs": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "stationNumber",
+        "customerName",
+        "itemsSummary",
+        "totalAmount",
+        "status",
+        "paymentStatus",
+        "jalaliDate",
+        "jalaliTime",
+        "note",
+        "createdAtMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WaitlistEntry": {
+      "title": "WaitlistEntry",
+      "description": "Short-term waiting queue entry when all 4 gaming consoles are occupied.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "phone": { "type": "string", "maxLength": 20 },
+        "controllers": { "type": "number" },
+        "preferredMinutes": { "type": "number" },
+        "note": { "type": "string", "maxLength": 150 },
+        "jalaliDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$" },
+        "jalaliTime": { "type": "string", "maxLength": 12, "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "customerName", "phone", "controllers", "preferredMinutes", "note", "jalaliDate", "jalaliTime", "createdAtMs", "createdAt"]
+    },
+    "CustomerRecord": {
+      "title": "CustomerRecord",
+      "description": "Regular customer profile and loyalty hours tracker scoped strictly to the shop workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "phone": { "type": "string", "maxLength": 20 },
+        "parentPhone": { "type": "string", "maxLength": 20, "description": "Optional parent or guardian contact number for deposit confirmations." },
+        "accountBalance": { "type": "number", "description": "Signed account balance in Toman: negative = debt (بدهکار), 0 = settled, positive = credit (طلبکار)." },
+        "visitsCount": { "type": "number" },
+        "totalPlayedMinutes": { "type": "number" },
+        "loyaltyMinutes": { "type": "number" },
+        "totalSpent": { "type": "number" },
+        "freeHoursRedeemed": { "type": "number" },
+        "defaultDiscountPercent": { "type": "number" },
+        "note": { "type": "string", "maxLength": 150 },
+        "lastVisitJalali": { "type": "string", "maxLength": 16 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "phone", "visitsCount", "totalPlayedMinutes", "loyaltyMinutes", "totalSpent", "freeHoursRedeemed", "defaultDiscountPercent", "note", "lastVisitJalali", "createdAtMs", "createdAt", "updatedAt"]
+    },
+    "ExpenseRecord": {
+      "title": "ExpenseRecord",
+      "description": "Shop operating expense entry used to reconcile cash drawer and real daily net profit.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "category": { "type": "string", "enum": ["buffet_stock", "maintenance", "utilities", "rent", "salary", "other"], "maxLength": 24 },
+        "amount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cash", "pos", "card_to_card"], "maxLength": 16 },
+        "jalaliDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$" },
+        "jalaliMonth": { "type": "string", "maxLength": 10, "pattern": "^[0-9]{4}/[0-9]{2}$" },
+        "jalaliTime": { "type": "string", "maxLength": 12, "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$" },
+        "note": { "type": "string", "maxLength": 150 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "category", "amount", "paymentMethod", "jalaliDate", "jalaliMonth", "jalaliTime", "note", "createdAtMs", "createdAt"]
+    },
+    "ShiftClosingRecord": {
+      "title": "ShiftClosingRecord",
+      "description": "Immutable end-of-shift cashbox reconciliation snapshot.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "operatorName": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "shiftLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "openingCash": { "type": "number" },
+        "cashIncome": { "type": "number" },
+        "posIncome": { "type": "number" },
+        "cardToCardIncome": { "type": "number" },
+        "totalIncome": { "type": "number" },
+        "cashExpenses": { "type": "number" },
+        "totalExpenses": { "type": "number" },
+        "expectedCashInDrawer": { "type": "number" },
+        "countedCash": { "type": "number" },
+        "cashDifference": { "type": "number" },
+        "netProfit": { "type": "number" },
+        "transactionsCount": { "type": "number" },
+        "note": { "type": "string", "maxLength": 180 },
+        "jalaliDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$" },
+        "jalaliTime": { "type": "string", "maxLength": 12, "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "operatorName", "shiftLabel", "openingCash", "cashIncome", "posIncome", "cardToCardIncome", "totalIncome", "cashExpenses", "totalExpenses", "expectedCashInDrawer", "countedCash", "cashDifference", "netProfit", "transactionsCount", "note", "jalaliDate", "jalaliTime", "createdAtMs", "createdAt"]
+    },
+    "TournamentRecord": {
+      "title": "TournamentRecord",
+      "description": "Bounded 4- or 8-player knockout FIFA tournament bracket.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "size": { "type": "number" },
+        "entryFee": { "type": "number" },
+        "prizeNote": { "type": "string", "maxLength": 120 },
+        "status": { "type": "string", "enum": ["active", "finished"], "maxLength": 16 },
+        "champion": { "type": "string", "maxLength": 80 },
+        "players": { "type": "array", "description": "Exactly 4 or 8 player display names." },
+        "matches": { "type": "array", "description": "Exactly 3 (size 4) or 7 (size 8) knockout match maps." },
+        "jalaliDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "size", "entryFee", "prizeNote", "status", "champion", "players", "matches", "jalaliDate", "createdAtMs", "createdAt", "updatedAt"]
+    },
+    "CreditLedgerEntry": {
+      "title": "CreditLedgerEntry",
+      "description": "Immutable ledger entry recording customer charges (unpaid play/debt), manual credits, and confirmed parent/guardian deposits.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "type": { "type": "string", "enum": ["charge", "credit", "parent_deposit"], "maxLength": 20 },
+        "amount": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["cash", "pos", "card_to_card", "none"], "maxLength": 16 },
+        "callerPhone": { "type": "string", "maxLength": 20 },
+        "note": { "type": "string", "maxLength": 180 },
+        "status": { "type": "string", "enum": ["confirmed"], "maxLength": 16 },
+        "stationNumber": { "type": "number", "description": "Console 1..4 if charged from checkout, or 0 for manual entry." },
+        "jalaliDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$" },
+        "jalaliTime": { "type": "string", "maxLength": 12, "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$" },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "customerId", "customerName", "type", "amount", "balanceAfter", "paymentMethod", "callerPhone", "note", "status", "stationNumber", "jalaliDate", "jalaliTime", "createdAtMs", "createdAt"]
+    },
+    "BuffetPriceOverride": {
+      "title": "BuffetPriceOverride",
+      "description": "Custom price override for a single buffet or coffee bar menu item, synced across all devices in the workspace.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "price": { "type": "number", "description": "Custom item price in Toman (0..500000000)." },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "price", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/workspaces/{userId}/config/{configId}": {
+      "schema": {
+        "$ref": "#/entities/ShopSettings"
+      },
+      "description": "Shop pricing, color theme, and POS terminal settings scoped strictly to the authenticated owner."
+    },
+    "/workspaces/{userId}/stations/{stationId}": {
+      "schema": {
+        "$ref": "#/entities/ActiveStation"
+      },
+      "description": "Live operational state for consoles 1 through 4."
+    },
+    "/workspaces/{userId}/transactions/{txId}": {
+      "schema": {
+        "$ref": "#/entities/TransactionRecord"
+      },
+      "description": "Immutable checkout ledger for daily and monthly financial reports."
+    },
+    "/workspaces/{userId}/debtors/{debtorId}": {
+      "schema": {
+        "$ref": "#/entities/DebtorRecord"
+      },
+      "description": "PII-isolated debtor ledger scoped strictly to the shop owner."
+    },
+    "/workspaces/{userId}/alerts/{alertId}": {
+      "schema": {
+        "$ref": "#/entities/ActivityAlert"
+      },
+      "description": "Immutable real-time modification and tamper alert feed synced to the owner's phone."
+    },
+    "/workspaces/{userId}/coffeeOrders/{orderId}": {
+      "schema": {
+        "$ref": "#/entities/CoffeeOrder"
+      },
+      "description": "Dedicated coffee bar preparation queue scoped to the shop workspace."
+    },
+    "/workspaces/{userId}/waitlist/{entryId}": {
+      "schema": {
+        "$ref": "#/entities/WaitlistEntry"
+      },
+      "description": "Active waiting list entries for customers awaiting a free console."
+    },
+    "/workspaces/{userId}/customers/{customerId}": {
+      "schema": {
+        "$ref": "#/entities/CustomerRecord"
+      },
+      "description": "PII-isolated regular customers and loyalty progress scoped to the shop workspace."
+    },
+    "/workspaces/{userId}/expenses/{expenseId}": {
+      "schema": {
+        "$ref": "#/entities/ExpenseRecord"
+      },
+      "description": "Immutable operating expenses ledger for cashbox and profit tracking."
+    },
+    "/workspaces/{userId}/shiftClosings/{shiftId}": {
+      "schema": {
+        "$ref": "#/entities/ShiftClosingRecord"
+      },
+      "description": "Immutable shift handover and end-of-day cash drawer closing records."
+    },
+    "/workspaces/{userId}/tournaments/{tournamentId}": {
+      "schema": {
+        "$ref": "#/entities/TournamentRecord"
+      },
+      "description": "FIFA knockout tournament brackets (4 or 8 players) scoped to the shop workspace."
+    },
+    "/workspaces/{userId}/creditLedger/{entryId}": {
+      "schema": {
+        "$ref": "#/entities/CreditLedgerEntry"
+      },
+      "description": "Immutable customer credit account movements including unpaid play charges, manual credits, and confirmed parent deposits."
+    },
+    "/workspaces/{userId}/buffetPrices/{itemId}": {
+      "schema": {
+        "$ref": "#/entities/BuffetPriceOverride"
+      },
+      "description": "Custom buffet and cafe menu item price overrides synced in real time across devices."
+    }
+  }
+}

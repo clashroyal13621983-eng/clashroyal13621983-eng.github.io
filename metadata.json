@@ -1,0 +1,6 @@
+{
+  "name": "mrfifa — مدیریت گیم نت",
+  "description": "سیستم مدیریت گیم نت mrfifa با کنترل 4 دستگاه، زمان‌بندی دقیق، پوز کارت، بدهکاران شمسی و گزارش‌گیری روزانه و ماهانه",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

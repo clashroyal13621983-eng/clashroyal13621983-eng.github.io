@@ -1,0 +1,1422 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeftRight,
+  Award,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Coffee,
+  Copy,
+  CreditCard,
+  Gift,
+  Loader2,
+  MessageCircle,
+  Percent,
+  Printer,
+  ReceiptText,
+  Split,
+  UserPlus,
+  Users,
+  Wallet,
+  X,
+} from 'lucide-react';
+import {
+  PAYMENT_METHOD_OPTIONS,
+  SCHEMA_LIMITS,
+  getPaymentMethodLabel,
+  type CustomerRecord,
+  type PaymentMethod,
+  type ShopSettings,
+  type StationState,
+} from '../types/gamenet';
+import {
+  formatDurationHMS,
+  formatToman,
+  getJalaliStamp,
+  toEnglishDigits,
+} from '../utils/jalali';
+import { buildWhatsAppShareUrl, copyTextSafely } from '../utils/messaging';
+import { dispatchToPosTerminal } from '../utils/posTerminal';
+import { getHourlyRate } from './ConsoleCard';
+
+export interface CheckoutRequest {
+  station: StationState;
+  method: PaymentMethod | 'debt';
+  liveAmount: number;
+  elapsedSeconds: number;
+  coAmount?: number;
+  coElapsedSeconds?: number;
+}
+
+export interface CheckoutLoyaltyPayload {
+  discountAmount?: number;
+  redeemedFreeHour?: boolean;
+  customerId?: string | null;
+  saveNewCustomer?: boolean;
+  customerPhone?: string;
+  addToCreditAccount?: boolean;
+}
+
+export interface SplitPaymentParams extends CheckoutLoyaltyPayload {
+  station: StationState;
+  cashAmount: number;
+  posAmount: number;
+  cardToCardAmount: number;
+  debtAmount: number;
+  elapsedSeconds: number;
+  posRef: string;
+  note: string;
+  firstName: string;
+  lastName: string;
+  phone: string;
+}
+
+interface CheckoutModalProps {
+  request: CheckoutRequest | null;
+  settings: ShopSettings;
+  customers?: CustomerRecord[];
+  onClose: () => void;
+  onConfirmPayment: (
+    params: {
+      station: StationState;
+      method: PaymentMethod;
+      finalAmount: number;
+      elapsedSeconds: number;
+      posRef: string;
+      note: string;
+    } & CheckoutLoyaltyPayload,
+  ) => Promise<void>;
+  onConfirmDebtor: (
+    params: {
+      station: StationState;
+      firstName: string;
+      lastName: string;
+      phone: string;
+      amount: number;
+      note: string;
+    } & CheckoutLoyaltyPayload,
+  ) => Promise<void>;
+  onConfirmSplitPayment?: (params: SplitPaymentParams) => Promise<void>;
+}
+
+export const CheckoutModal: React.FC<CheckoutModalProps> = ({
+  request,
+  settings,
+  customers = [],
+  onClose,
+  onConfirmPayment,
+  onConfirmDebtor,
+  onConfirmSplitPayment,
+}) => {
+  const [selectedMethod, setSelectedMethod] = useState<PaymentMethod>('cash');
+  const [isSplit, setIsSplit] = useState<boolean>(false);
+  const [splitCash, setSplitCash] = useState<string>('0');
+  const [splitPos, setSplitPos] = useState<string>('0');
+  const [splitCard, setSplitCard] = useState<string>('0');
+  const [splitDebt, setSplitDebt] = useState<string>('0');
+  const [finalAmount, setFinalAmount] = useState<string>('0');
+  const [showDiscount, setShowDiscount] = useState<boolean>(false);
+  const [discountType, setDiscountType] = useState<'amount' | 'percent'>('amount');
+  const [discountInput, setDiscountInput] = useState<string>('');
+  const [redeemFreeHour, setRedeemFreeHour] = useState<boolean>(false);
+  const [saveNewCustomer, setSaveNewCustomer] = useState<boolean>(false);
+  const [customerPhone, setCustomerPhone] = useState<string>('');
+  const [addToCreditAccount, setAddToCreditAccount] = useState<boolean>(true);
+  const [posRef, setPosRef] = useState<string>('');
+  const [posMessage, setPosMessage] = useState<string>('');
+  const [posLoading, setPosLoading] = useState<boolean>(false);
+  const [note, setNote] = useState<string>('');
+  const [firstName, setFirstName] = useState<string>('');
+  const [lastName, setLastName] = useState<string>('');
+  const [phone, setPhone] = useState<string>('');
+  const [submitting, setSubmitting] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string>('');
+  const [showReceipt, setShowReceipt] = useState<boolean>(false);
+  const [copiedReceipt, setCopiedReceipt] = useState<boolean>(false);
+
+  const customersRef = useRef<CustomerRecord[]>(customers);
+  customersRef.current = customers;
+
+  const loyaltyTargetHours = Math.max(
+    SCHEMA_LIMITS.LOYALTY_HOURS_MIN,
+    Math.min(
+      SCHEMA_LIMITS.LOYALTY_HOURS_MAX,
+      Math.round(Number(settings.loyaltyHoursTarget) || 10),
+    ),
+  );
+  const loyaltyTargetMinutes = loyaltyTargetHours * 60;
+
+  useEffect(() => {
+    if (!request) return;
+    const handleKey = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && !submitting) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKey);
+    return () => window.removeEventListener('keydown', handleKey);
+  }, [request, submitting, onClose]);
+
+  useEffect(() => {
+    if (!request) return;
+    setSelectedMethod(
+      request.method === 'pos' || request.method === 'card_to_card'
+        ? request.method
+        : 'cash',
+    );
+    setIsSplit(false);
+    setSplitCash('0');
+    setSplitPos('0');
+    setSplitCard('0');
+    setSplitDebt('0');
+
+    const coAmt = Math.max(0, Number(request.coAmount) || 0);
+    const coSecs = Math.max(0, Number(request.coElapsedSeconds) || 0);
+    const buffetAmt = Math.max(0, Number(request.station.buffetAmount) || 0);
+    const extraRoundsCount = Math.max(
+      0,
+      Math.floor(Number(request.station.extraRounds) || 0),
+    );
+    const extraRoundUnit = Math.max(0, Number(settings.extraRoundPrice) || 0);
+    const extraRoundsAmt = extraRoundsCount * extraRoundUnit;
+    const subtotal = Math.max(
+      0,
+      Math.round(request.liveAmount + coAmt + buffetAmt + extraRoundsAmt),
+    );
+
+    const rawCustomer = (request.station.customerName || '').trim();
+    const matched = rawCustomer
+      ? customersRef.current.find(
+          (c) => c.name.trim().toLowerCase() === rawCustomer.toLowerCase(),
+        )
+      : undefined;
+
+    const targetMins =
+      Math.max(
+        SCHEMA_LIMITS.LOYALTY_HOURS_MIN,
+        Math.min(
+          SCHEMA_LIMITS.LOYALTY_HOURS_MAX,
+          Math.round(Number(settings.loyaltyHoursTarget) || 10),
+        ),
+      ) * 60;
+    const hasFreeHour = matched ? matched.loyaltyMinutes >= targetMins : false;
+    const vipPct = matched
+      ? Math.max(0, Math.min(100, Math.round(matched.defaultDiscountPercent || 0)))
+      : 0;
+
+    setRedeemFreeHour(false);
+    if (vipPct > 0) {
+      setDiscountType('percent');
+      setDiscountInput(String(vipPct));
+      setShowDiscount(true);
+      const vipDiscount = Math.round((subtotal * vipPct) / 100);
+      setFinalAmount(String(Math.max(0, subtotal - vipDiscount)));
+    } else {
+      setDiscountType('amount');
+      setDiscountInput('');
+      setShowDiscount(hasFreeHour);
+      setFinalAmount(String(subtotal));
+    }
+
+    setSaveNewCustomer(false);
+    setCustomerPhone(matched?.phone || '');
+    setAddToCreditAccount(true);
+    setPosRef('');
+    setPosMessage('');
+    const coName = request.station.coPlayer?.customerName?.trim();
+    const partsNote = [
+      rawCustomer,
+      coAmt > 0 || coSecs > 0
+        ? `هم‌بازی${coName ? ` (${coName})` : ''}: ${formatDurationHMS(coSecs)} (${formatToman(coAmt)} ت)`
+        : '',
+      extraRoundsAmt > 0
+        ? `${extraRoundsCount} دست وقت اضافه (${formatToman(extraRoundsAmt)} ت)`
+        : '',
+      buffetAmt > 0 && request.station.buffetSummary
+        ? `بوفه: ${request.station.buffetSummary}`
+        : buffetAmt > 0
+          ? `بوفه (${formatToman(buffetAmt)} تومان)`
+          : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
+    setNote(partsNote.slice(0, SCHEMA_LIMITS.TX_NOTE_MAX));
+    const parts = rawCustomer.split(/\s+/);
+    setFirstName(parts[0] || '');
+    setLastName(parts.slice(1).join(' ') || '');
+    setPhone(matched?.phone || '');
+    setErrorMsg('');
+    setPosLoading(false);
+    setSubmitting(false);
+    setShowReceipt(false);
+    setCopiedReceipt(false);
+  }, [request, settings.extraRoundPrice, settings.loyaltyHoursTarget]);
+
+  const rawCustomerName = (request?.station.customerName || '').trim();
+  const matchedCustomer = useMemo(() => {
+    if (!rawCustomerName) return null;
+    const target = rawCustomerName.toLowerCase();
+    return (
+      customers.find((c) => c.name.trim().toLowerCase() === target) || null
+    );
+  }, [customers, rawCustomerName]);
+
+  if (!request) return null;
+
+  const isDebt = request.method === 'debt';
+  const activeMethod: PaymentMethod = selectedMethod;
+  const splitEnabled = !isDebt && isSplit && Boolean(onConfirmSplitPayment);
+  const coAmt = Math.max(0, Number(request.coAmount) || 0);
+  const coSecs = Math.max(0, Number(request.coElapsedSeconds) || 0);
+  const buffetAmt = Math.max(0, Number(request.station.buffetAmount) || 0);
+  const extraCount = Math.max(
+    0,
+    Math.floor(Number(request.station.extraRounds) || 0),
+  );
+  const extraUnit = Math.max(0, Number(settings.extraRoundPrice) || 0);
+  const extraAmt = extraCount * extraUnit;
+  const baseSubtotal = Math.max(
+    0,
+    Math.round(request.liveAmount + coAmt + buffetAmt + extraAmt),
+  );
+  const hasBreakdown =
+    coAmt > 0 || coSecs > 0 || buffetAmt > 0 || extraAmt > 0;
+
+  const freeHoursAvailable = matchedCustomer
+    ? Math.floor((matchedCustomer.loyaltyMinutes || 0) / loyaltyTargetMinutes)
+    : 0;
+  const loyaltyRemainderMinutes = matchedCustomer
+    ? (matchedCustomer.loyaltyMinutes || 0) % loyaltyTargetMinutes
+    : 0;
+  const freeHourValue = Math.max(
+    0,
+    Math.round(getHourlyRate(request.station.controllers, settings)),
+  );
+
+  const computeDiscountBreakdown = (
+    useFree: boolean,
+    dType: 'amount' | 'percent',
+    dInput: string,
+  ) => {
+    const freeDisc = useFree ? Math.min(baseSubtotal, freeHourValue) : 0;
+    const afterFree = Math.max(0, baseSubtotal - freeDisc);
+    const rawNum = Number(toEnglishDigits(dInput).replace(/[^\d]/g, '')) || 0;
+    const manualDisc =
+      dType === 'percent'
+        ? Math.round((afterFree * Math.min(100, rawNum)) / 100)
+        : Math.min(afterFree, rawNum);
+    const totalDisc = Math.min(baseSubtotal, freeDisc + manualDisc);
+    return {
+      freeDisc,
+      manualDisc,
+      totalDisc,
+      net: Math.max(0, baseSubtotal - totalDisc),
+    };
+  };
+
+  const discountBreakdown = computeDiscountBreakdown(
+    redeemFreeHour,
+    discountType,
+    discountInput,
+  );
+  const totalDiscount = discountBreakdown.totalDisc;
+
+  const recalcFinalAmount = (
+    useFree: boolean,
+    dType: 'amount' | 'percent',
+    dInput: string,
+  ) => {
+    const next = computeDiscountBreakdown(useFree, dType, dInput);
+    setFinalAmount(String(next.net));
+  };
+
+  const parseMoney = (val: string) =>
+    Math.max(
+      0,
+      Math.min(
+        SCHEMA_LIMITS.MAX_AMOUNT,
+        Number(toEnglishDigits(val).replace(/[^\d]/g, '')) || 0,
+      ),
+    );
+
+  const parsedAmount = parseMoney(finalAmount);
+  const cashLeg = parseMoney(splitCash);
+  const posLeg = parseMoney(splitPos);
+  const cardLeg = parseMoney(splitCard);
+  const debtLeg = parseMoney(splitDebt);
+  const splitSum = cashLeg + posLeg + cardLeg + debtLeg;
+  const splitRemaining = parsedAmount - splitSum;
+
+  const stamp = getJalaliStamp(new Date());
+
+  const buildLoyaltyPayload = (): CheckoutLoyaltyPayload => ({
+    discountAmount: totalDiscount,
+    redeemedFreeHour: redeemFreeHour && freeHoursAvailable > 0,
+    customerId: matchedCustomer?.id ?? null,
+    saveNewCustomer: !matchedCustomer && Boolean(rawCustomerName) && saveNewCustomer,
+    customerPhone: toEnglishDigits(customerPhone || phone)
+      .trim()
+      .slice(0, SCHEMA_LIMITS.PHONE_MAX),
+    addToCreditAccount,
+  });
+
+  const buildReceiptText = (): string => {
+    const lines = [
+      `فاکتور گیم‌نت MRFIFA GAME — دستگاه ${request.station.stationNumber}`,
+      `تاریخ: ${stamp.jalaliDate} — ساعت: ${stamp.jalaliTime}`,
+      rawCustomerName ? `مشتری: ${rawCustomerName}` : '',
+      `نفر اول (${request.station.controllers} دسته / ${formatDurationHMS(request.elapsedSeconds)}): ${formatToman(request.liveAmount)} تومان`,
+      coAmt > 0 || coSecs > 0
+        ? `وقت نفر دوم / هم‌بازی (${formatDurationHMS(coSecs)}): ${formatToman(coAmt)} تومان`
+        : '',
+      extraAmt > 0
+        ? `وقت اضافه (${extraCount} دست): ${formatToman(extraAmt)} تومان`
+        : '',
+      buffetAmt > 0
+        ? `بوفه${request.station.buffetSummary ? ` (${request.station.buffetSummary})` : ''}: ${formatToman(buffetAmt)} تومان`
+        : '',
+      redeemFreeHour && discountBreakdown.freeDisc > 0
+        ? `امتیاز ۱ ساعت رایگان باشگاه مشتریان: -${formatToman(discountBreakdown.freeDisc)} تومان`
+        : '',
+      discountBreakdown.manualDisc > 0
+        ? `تخفیف${discountType === 'percent' ? ` (${discountInput}%)` : ''}: -${formatToman(discountBreakdown.manualDisc)} تومان`
+        : '',
+      isDebt
+        ? 'روش تسویه: ثبت در دفتر بدهکاران'
+        : splitEnabled
+          ? 'روش تسویه: پرداخت ترکیبی'
+          : `روش تسویه: ${getPaymentMethodLabel(activeMethod)}`,
+      splitEnabled && cashLeg > 0 ? `  - نقدی: ${formatToman(cashLeg)} تومان` : '',
+      splitEnabled && posLeg > 0 ? `  - پوز کارت: ${formatToman(posLeg)} تومان` : '',
+      splitEnabled && cardLeg > 0
+        ? `  - کارت به کارت: ${formatToman(cardLeg)} تومان`
+        : '',
+      splitEnabled && debtLeg > 0 ? `  - بدهکار: ${formatToman(debtLeg)} تومان` : '',
+      posRef.trim() ? `شماره پیگیری / کارت: ${posRef.trim()}` : '',
+      `مبلغ نهایی: ${formatToman(parsedAmount)} تومان`,
+    ].filter(Boolean);
+    return lines.join('\n');
+  };
+
+  const handleCopyReceipt = async () => {
+    const ok = await copyTextSafely(buildReceiptText());
+    if (ok) {
+      setCopiedReceipt(true);
+      window.setTimeout(() => setCopiedReceipt(false), 2000);
+    }
+  };
+
+  const handleTriggerPos = async () => {
+    setPosLoading(true);
+    setPosMessage('');
+    const res = await dispatchToPosTerminal({
+      mode: settings.posMode,
+      endpoint: settings.posEndpoint,
+      amountToman: parsedAmount,
+      stationNumber: request.station.stationNumber,
+    });
+    setPosLoading(false);
+    setPosMessage(res.message);
+    if (res.posRef) {
+      setPosRef(res.posRef);
+    }
+    if (res.success && !res.requiresManualConfirm) {
+      setSubmitting(true);
+      try {
+        await onConfirmPayment({
+          station: request.station,
+          method: 'pos',
+          finalAmount: parsedAmount,
+          elapsedSeconds: request.elapsedSeconds,
+          posRef: res.posRef,
+          note: note.trim().slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+          ...buildLoyaltyPayload(),
+        });
+      } finally {
+        setSubmitting(false);
+      }
+    }
+  };
+
+  const handleToggleSplit = () => {
+    setErrorMsg('');
+    if (!isSplit) {
+      setSplitCash(activeMethod === 'cash' ? String(parsedAmount) : '0');
+      setSplitPos(activeMethod === 'pos' ? String(parsedAmount) : '0');
+      setSplitCard(activeMethod === 'card_to_card' ? String(parsedAmount) : '0');
+      setSplitDebt('0');
+      setIsSplit(true);
+    } else {
+      setIsSplit(false);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    const loyaltyPayload = buildLoyaltyPayload();
+
+    if (isDebt) {
+      if (!firstName.trim() || !lastName.trim()) {
+        setErrorMsg('نام و نام خانوادگی بدهکار را وارد کنید.');
+        return;
+      }
+      const cleanPhone = toEnglishDigits(phone).trim();
+      if (cleanPhone.length < SCHEMA_LIMITS.PHONE_MIN) {
+        setErrorMsg('شماره تلفن معتبر وارد کنید.');
+        return;
+      }
+      setSubmitting(true);
+      try {
+        await onConfirmDebtor({
+          station: request.station,
+          firstName: firstName.trim().slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
+          lastName: lastName.trim().slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
+          phone: cleanPhone.slice(0, SCHEMA_LIMITS.PHONE_MAX),
+          amount: parsedAmount,
+          note: note.trim().slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+          ...loyaltyPayload,
+        });
+      } catch {
+        setErrorMsg('خطا در ثبت بدهکار.');
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    if (splitEnabled && onConfirmSplitPayment && parsedAmount > 0) {
+      if (splitRemaining !== 0) {
+        setErrorMsg(
+          splitRemaining > 0
+            ? `مبلغ ${formatToman(splitRemaining)} تومان هنوز تقسیم نشده است.`
+            : `جمع مبالغ ${formatToman(Math.abs(splitRemaining))} تومان بیشتر از مبلغ نهایی است.`,
+        );
+        return;
+      }
+      if (debtLeg > 0) {
+        if (!firstName.trim() || !lastName.trim()) {
+          setErrorMsg('برای بخش بدهکار، نام و نام خانوادگی را وارد کنید.');
+          return;
+        }
+        const cleanPhone = toEnglishDigits(phone).trim();
+        if (cleanPhone.length < SCHEMA_LIMITS.PHONE_MIN) {
+          setErrorMsg('برای بخش بدهکار، شماره تلفن حداقل ۴ رقم باشد.');
+          return;
+        }
+      }
+      setSubmitting(true);
+      try {
+        await onConfirmSplitPayment({
+          station: request.station,
+          cashAmount: cashLeg,
+          posAmount: posLeg,
+          cardToCardAmount: cardLeg,
+          debtAmount: debtLeg,
+          elapsedSeconds: request.elapsedSeconds,
+          posRef:
+            posLeg > 0 || cardLeg > 0
+              ? toEnglishDigits(posRef).trim().slice(0, SCHEMA_LIMITS.POS_REF_MAX)
+              : '',
+          note: note.trim().slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+          firstName: firstName.trim().slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
+          lastName: lastName.trim().slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
+          phone: toEnglishDigits(phone).trim().slice(0, SCHEMA_LIMITS.PHONE_MAX),
+          ...loyaltyPayload,
+        });
+      } catch {
+        setErrorMsg('خطا در ثبت پرداخت ترکیبی.');
+        setSubmitting(false);
+      }
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      await onConfirmPayment({
+        station: request.station,
+        method: activeMethod,
+        finalAmount: parsedAmount,
+        elapsedSeconds: request.elapsedSeconds,
+        posRef:
+          activeMethod === 'pos' || activeMethod === 'card_to_card'
+            ? toEnglishDigits(posRef).trim().slice(0, SCHEMA_LIMITS.POS_REF_MAX)
+            : '',
+        note: note.trim().slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+        ...loyaltyPayload,
+      });
+    } catch {
+      setErrorMsg('خطا در ثبت تسویه حساب.');
+      setSubmitting(false);
+    }
+  };
+
+  const title = isDebt
+    ? `ثبت بدهکار — دستگاه ${request.station.stationNumber}`
+    : splitEnabled
+      ? `پرداخت ترکیبی — دستگاه ${request.station.stationNumber}`
+      : activeMethod === 'pos'
+        ? `تسویه پوز کارت — دستگاه ${request.station.stationNumber}`
+        : activeMethod === 'card_to_card'
+          ? `تسویه کارت به کارت — دستگاه ${request.station.stationNumber}`
+          : `تسویه نقدی — دستگاه ${request.station.stationNumber}`;
+
+  const renderMethodIcon = (method: PaymentMethod, className: string) => {
+    if (method === 'pos') return <CreditCard className={className} />;
+    if (method === 'card_to_card') return <ArrowLeftRight className={className} />;
+    return <Wallet className={className} />;
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 dark:bg-black/75 backdrop-blur-sm p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+    >
+      <div className="w-full max-w-md max-h-[92dvh] overflow-y-auto bg-white/90 dark:bg-[#101826]/92 backdrop-blur-xl border border-slate-200 dark:border-white/15 rounded-2xl shadow-2xl">
+        <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 sm:py-4 border-b border-slate-200/80 dark:border-white/10 sticky top-0 bg-white/95 dark:bg-[#101826]/95 backdrop-blur-xl z-10">
+          <div className="flex items-center gap-2 text-slate-900 dark:text-white font-bold text-sm sm:text-base min-w-0">
+            {isDebt ? (
+              <UserPlus className="w-5 h-5 text-amber-500 dark:text-amber-400 shrink-0" />
+            ) : activeMethod === 'pos' ? (
+              <CreditCard className="w-5 h-5 text-sky-500 dark:text-sky-400 shrink-0" />
+            ) : (
+              renderMethodIcon(
+                activeMethod,
+                'w-5 h-5 text-emerald-500 dark:text-emerald-400 shrink-0',
+              )
+            )}
+            <span className="truncate">{title}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-200/70 dark:hover:bg-white/10 transition-colors cursor-pointer shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="p-4 sm:p-5 space-y-4">
+          {/* Session Summary Strip */}
+          <div className="grid grid-cols-3 gap-2 bg-slate-100/85 dark:bg-black/35 border border-slate-300/70 dark:border-white/10 rounded-xl p-3 text-xs">
+            <div>
+              <div className="text-slate-500 dark:text-slate-400">مدت بازی نفر اول</div>
+              <div className="font-digits font-semibold text-slate-900 dark:text-white mt-0.5">
+                {formatDurationHMS(request.elapsedSeconds)}
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 dark:text-slate-400">تعداد دسته</div>
+              <div className="font-digits font-semibold text-slate-900 dark:text-white mt-0.5">
+                {request.station.controllers} دسته
+              </div>
+            </div>
+            <div>
+              <div className="text-slate-500 dark:text-slate-400">تاریخ شمسی</div>
+              <div className="font-digits font-semibold text-slate-900 dark:text-white mt-0.5">
+                {stamp.jalaliDate}
+              </div>
+            </div>
+          </div>
+
+          {hasBreakdown ? (
+            <div className="rounded-xl bg-amber-500/15 dark:bg-amber-500/10 border border-amber-400/35 p-3 text-xs space-y-1.5">
+              <div className="flex items-center justify-between text-slate-700 dark:text-slate-300">
+                <span>
+                  هزینه نفر اول (<span className="font-digits">{formatDurationHMS(request.elapsedSeconds)}</span>):
+                </span>
+                <span className="font-digits font-bold">
+                  {formatToman(request.liveAmount)} تومان
+                </span>
+              </div>
+              {coAmt > 0 || coSecs > 0 ? (
+                <div className="flex items-center justify-between gap-2 text-cyan-800 dark:text-cyan-300">
+                  <span className="inline-flex items-center gap-1 truncate">
+                    <Users className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      نفر دوم / هم‌بازی (<span className="font-digits">{formatDurationHMS(coSecs)}</span>):
+                    </span>
+                  </span>
+                  <span className="font-digits font-bold shrink-0">
+                    +{formatToman(coAmt)} تومان
+                  </span>
+                </div>
+              ) : null}
+              {extraAmt > 0 ? (
+                <div className="flex items-center justify-between gap-2 text-emerald-700 dark:text-emerald-300">
+                  <span className="truncate">
+                    دست وقت اضافه (<span className="font-digits">{extraCount}</span> دست ×{' '}
+                    <span className="font-digits">{formatToman(extraUnit)}</span>):
+                  </span>
+                  <span className="font-digits font-bold shrink-0">
+                    +{formatToman(extraAmt)} تومان
+                  </span>
+                </div>
+              ) : null}
+              {buffetAmt > 0 ? (
+                <div className="flex items-center justify-between gap-2 text-amber-800 dark:text-amber-300">
+                  <span className="inline-flex items-center gap-1 truncate">
+                    <Coffee className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      بوفه ({request.station.buffetSummary || 'سفارش دستگاه'}):
+                    </span>
+                  </span>
+                  <span className="font-digits font-bold shrink-0">
+                    +{formatToman(buffetAmt)} تومان
+                  </span>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* Compact Collapsible Discount & Loyalty Row */}
+          <div className="rounded-xl border border-slate-300/75 dark:border-white/10 bg-slate-100/70 dark:bg-white/[0.03] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowDiscount((v) => !v)}
+              className="w-full flex items-center justify-between gap-2 px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-white/5 transition-colors cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                {freeHoursAvailable > 0 ? (
+                  <Gift className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                ) : (
+                  <Percent className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                )}
+                <span className="truncate">
+                  تخفیف / امتیاز مشتری
+                  {matchedCustomer ? ` (${matchedCustomer.name})` : ''}
+                </span>
+                {freeHoursAvailable > 0 ? (
+                  <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[10px] font-bold font-digits shrink-0">
+                    {freeHoursAvailable} ساعت رایگان
+                  </span>
+                ) : totalDiscount > 0 ? (
+                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold font-digits shrink-0">
+                    -{formatToman(totalDiscount)} ت
+                  </span>
+                ) : null}
+              </span>
+              {showDiscount ? (
+                <ChevronUp className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              )}
+            </button>
+
+            {showDiscount ? (
+              <div className="px-3 pb-3 pt-1.5 border-t border-slate-200/80 dark:border-white/10 space-y-2.5 text-xs">
+                {matchedCustomer ? (
+                  <div className="rounded-lg bg-emerald-500/10 dark:bg-emerald-950/30 border border-emerald-500/25 p-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                      <span className="inline-flex items-center gap-1 font-bold text-emerald-800 dark:text-emerald-300">
+                        <Award className="w-3.5 h-3.5" />
+                        <span>عضو باشگاه مشتریان</span>
+                      </span>
+                      <span className="font-digits text-slate-600 dark:text-slate-300">
+                        امتیاز: {(loyaltyRemainderMinutes / 60).toFixed(1)} از {loyaltyTargetHours} ساعت
+                      </span>
+                    </div>
+                    {freeHoursAvailable > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !redeemFreeHour;
+                          setRedeemFreeHour(next);
+                          recalcFinalAmount(next, discountType, discountInput);
+                        }}
+                        className={`w-full inline-flex items-center justify-center gap-1.5 py-1.5 px-2.5 rounded-lg border text-[11px] font-bold transition-colors cursor-pointer ${
+                          redeemFreeHour
+                            ? 'bg-amber-500 text-slate-950 border-amber-400'
+                            : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-800 dark:text-amber-200 border-amber-500/40'
+                        }`}
+                      >
+                        <Gift className="w-3.5 h-3.5" />
+                        <span>
+                          {redeemFreeHour
+                            ? `لغو ۱ ساعت رایگان (-${formatToman(discountBreakdown.freeDisc)} ت)`
+                            : `اعمال ۱ ساعت رایگان (-${formatToman(Math.min(baseSubtotal, freeHourValue))} ت)`}
+                        </span>
+                      </button>
+                    ) : null}
+                  </div>
+                ) : rawCustomerName ? (
+                  <div className="space-y-1.5">
+                    <label className="inline-flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={saveNewCustomer}
+                        onChange={(e) => setSaveNewCustomer(e.target.checked)}
+                        className="rounded border-slate-400 text-emerald-600 focus:ring-emerald-500"
+                      />
+                      <span>ذخیره «{rawCustomerName}» در مشتریان ثابت (ثبت امتیاز)</span>
+                    </label>
+                    {saveNewCustomer ? (
+                      <input
+                        type="tel"
+                        maxLength={SCHEMA_LIMITS.PHONE_MAX}
+                        value={customerPhone}
+                        onChange={(e) => setCustomerPhone(toEnglishDigits(e.target.value))}
+                        placeholder="شماره تماس (اختیاری)"
+                        className="w-full bg-white dark:bg-black/45 border border-slate-300 dark:border-white/15 rounded-lg px-2.5 py-1.5 text-[11px] font-digits text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                      />
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <div className="flex items-center gap-1.5">
+                  <div className="grid grid-cols-2 p-0.5 rounded-lg bg-slate-200/80 dark:bg-black/40 border border-slate-300/75 dark:border-white/10 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDiscountType('amount');
+                        recalcFinalAmount(redeemFreeHour, 'amount', discountInput);
+                      }}
+                      className={`px-2 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                        discountType === 'amount'
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      تومان
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDiscountType('percent');
+                        const capped = String(
+                          Math.min(
+                            100,
+                            Number(toEnglishDigits(discountInput).replace(/[^\d]/g, '')) || 0,
+                          ) || '',
+                        );
+                        setDiscountInput(capped);
+                        recalcFinalAmount(redeemFreeHour, 'percent', capped);
+                      }}
+                      className={`px-2 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                        discountType === 'percent'
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      درصد %
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={discountInput}
+                    onChange={(e) => {
+                      const raw = toEnglishDigits(e.target.value).replace(/[^\d]/g, '');
+                      const next =
+                        discountType === 'percent' && raw
+                          ? String(Math.min(100, Number(raw)))
+                          : raw;
+                      setDiscountInput(next);
+                      recalcFinalAmount(redeemFreeHour, discountType, next);
+                    }}
+                    placeholder={discountType === 'percent' ? 'مثلاً 10' : 'مبلغ تخفیف'}
+                    className="flex-1 min-w-0 bg-white dark:bg-black/45 border border-slate-300 dark:border-white/15 rounded-lg px-2.5 py-1.5 text-xs font-digits text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                  />
+                  {totalDiscount > 0 ? (
+                    <span className="text-[11px] font-digits font-bold text-emerald-700 dark:text-emerald-400 shrink-0">
+                      -{formatToman(totalDiscount)}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          {/* Payment Method Selector (1. نقدی | 2. پوز کارت | 3. کارت به کارت) */}
+          {!isDebt ? (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  روش پرداخت
+                </span>
+                {onConfirmSplitPayment ? (
+                  <button
+                    type="button"
+                    onClick={handleToggleSplit}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-bold transition-colors cursor-pointer ${
+                      splitEnabled
+                        ? 'bg-emerald-600/20 border-emerald-500 text-emerald-800 dark:text-emerald-200'
+                        : 'bg-slate-100/80 dark:bg-white/5 border-slate-300/75 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    <Split className="w-3 h-3" />
+                    <span>{splitEnabled ? 'بازگشت به پرداخت تکی' : 'پرداخت ترکیبی'}</span>
+                  </button>
+                ) : null}
+              </div>
+
+              {!splitEnabled ? (
+                <div className="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="روش پرداخت">
+                  {PAYMENT_METHOD_OPTIONS.map((opt) => {
+                    const isActive = activeMethod === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={isActive}
+                        onClick={() => {
+                          setSelectedMethod(opt.id);
+                          setPosMessage('');
+                        }}
+                        className={`min-w-0 inline-flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-xl border text-xs font-bold transition-all active:scale-95 cursor-pointer ${
+                          isActive
+                            ? 'bg-emerald-600/20 dark:bg-emerald-500/20 border-emerald-600 dark:border-emerald-400 text-emerald-800 dark:text-emerald-200 ring-1 ring-emerald-500/40 shadow-sm'
+                            : 'bg-slate-100/80 dark:bg-white/5 border-slate-300/80 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
+                        }`}
+                      >
+                        {renderMethodIcon(opt.id, 'w-3.5 h-3.5 shrink-0')}
+                        <span className="truncate">{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="rounded-xl bg-emerald-500/10 dark:bg-emerald-950/25 border border-emerald-500/35 p-3 space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        {
+                          key: 'cash',
+                          label: 'نقدی',
+                          value: splitCash,
+                          num: cashLeg,
+                          setter: setSplitCash,
+                        },
+                        {
+                          key: 'pos',
+                          label: 'پوز کارت',
+                          value: splitPos,
+                          num: posLeg,
+                          setter: setSplitPos,
+                        },
+                        {
+                          key: 'card',
+                          label: 'کارت به کارت',
+                          value: splitCard,
+                          num: cardLeg,
+                          setter: setSplitCard,
+                        },
+                        {
+                          key: 'debt',
+                          label: 'بدهکار (نسیه)',
+                          value: splitDebt,
+                          num: debtLeg,
+                          setter: setSplitDebt,
+                        },
+                      ] as const
+                    ).map((field) => (
+                      <div key={field.key} className="space-y-1">
+                        <div className="flex items-center justify-between gap-1 text-[11px]">
+                          <span className="text-slate-700 dark:text-slate-200 font-semibold">
+                            {field.label}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              field.setter(String(Math.max(0, field.num + splitRemaining)))
+                            }
+                            className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300 hover:underline cursor-pointer"
+                          >
+                            باقیمانده
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          value={field.value}
+                          onChange={(e) =>
+                            field.setter(toEnglishDigits(e.target.value).replace(/[^\d]/g, ''))
+                          }
+                          className="w-full bg-white dark:bg-black/50 border border-slate-300 dark:border-white/15 rounded-lg px-2.5 py-1.5 text-xs font-digits font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                  <div
+                    className={`flex items-center justify-between text-[11px] font-bold px-2.5 py-1.5 rounded-lg border ${
+                      splitRemaining === 0
+                        ? 'bg-emerald-500/20 border-emerald-500/40 text-emerald-800 dark:text-emerald-200'
+                        : splitRemaining > 0
+                          ? 'bg-amber-500/15 border-amber-500/35 text-amber-800 dark:text-amber-200'
+                          : 'bg-rose-500/15 border-rose-500/35 text-rose-800 dark:text-rose-200'
+                    }`}
+                  >
+                    <span>
+                      {splitRemaining === 0
+                        ? 'تراز شد — آماده ثبت'
+                        : splitRemaining > 0
+                          ? 'مانده برای تقسیم:'
+                          : 'مبلغ اضافی:'}
+                    </span>
+                    <span className="font-digits">
+                      {formatToman(Math.abs(splitRemaining))} تومان
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          {/* Editable Final Amount + Up/Down Rounding Controls */}
+          <div className="space-y-2">
+            <label className="block">
+              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                مبلغ نهایی (تومان)
+              </span>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={finalAmount}
+                onChange={(e) => setFinalAmount(toEnglishDigits(e.target.value))}
+                className="w-full bg-white dark:bg-black/45 border border-slate-300 dark:border-white/15 rounded-xl px-3.5 py-2.5 text-lg font-digits font-bold text-emerald-700 dark:text-emerald-400 focus:outline-none focus:border-emerald-500"
+              />
+              <span className="block text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                معادل <span className="font-digits">{formatToman(parsedAmount * 10)}</span> ریال
+              </span>
+            </label>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  const step = settings.roundingStep || 5000;
+                  const next =
+                    parsedAmount % step === 0
+                      ? Math.max(0, parsedAmount - step)
+                      : Math.floor(parsedAmount / step) * step;
+                  setFinalAmount(String(next));
+                }}
+                className="py-1.5 px-2 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/10 text-[11px] font-medium text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+              >
+                گرد پایین (<span className="font-digits">{formatToman(settings.roundingStep || 5000)}</span>)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const step = settings.roundingStep || 5000;
+                  const next =
+                    parsedAmount % step === 0
+                      ? parsedAmount + step
+                      : Math.ceil(parsedAmount / step) * step;
+                  setFinalAmount(String(Math.min(SCHEMA_LIMITS.MAX_AMOUNT, next)));
+                }}
+                className="py-1.5 px-2 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/10 text-[11px] font-medium text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+              >
+                گرد بالا (<span className="font-digits">{formatToman(settings.roundingStep || 5000)}</span>)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next =
+                    parsedAmount % 1000 === 0
+                      ? Math.max(0, parsedAmount - 1000)
+                      : Math.floor(parsedAmount / 1000) * 1000;
+                  setFinalAmount(String(next));
+                }}
+                className="py-1.5 px-2 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/10 text-[11px] font-medium text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
+              >
+                گرد پایین <span className="font-digits">1,000</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next =
+                    parsedAmount % 1000 === 0
+                      ? parsedAmount + 1000
+                      : Math.ceil(parsedAmount / 1000) * 1000;
+                  setFinalAmount(String(Math.min(SCHEMA_LIMITS.MAX_AMOUNT, next)));
+                }}
+                className="py-1.5 px-2 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/10 text-[11px] font-medium text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
+              >
+                گرد بالا <span className="font-digits">1,000</span>
+              </button>
+            </div>
+          </div>
+
+          {/* POS Terminal Bridge Action */}
+          {!isDebt && !splitEnabled && activeMethod === 'pos' ? (
+            <div className="space-y-3 bg-sky-500/10 dark:bg-sky-950/30 border border-sky-500/30 rounded-xl p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs text-sky-800 dark:text-sky-200">
+                  حالت پوز:{' '}
+                  <span className="font-semibold">
+                    {settings.posMode === 'local-bridge'
+                      ? 'اتصال شبکه PC-POS'
+                      : settings.posMode === 'web-serial'
+                        ? 'کابل USB / پورت سریال'
+                        : 'کارت‌خوان مستقل'}
+                  </span>
+                </div>
+                {settings.posMode !== 'manual' ? (
+                  <button
+                    type="button"
+                    disabled={posLoading}
+                    onClick={handleTriggerPos}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {posLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <CreditCard className="w-3.5 h-3.5" />
+                    )}
+                    <span>ارسال مبلغ به کارت‌خوان پوز</span>
+                  </button>
+                ) : (
+                  <span className="text-[11px] font-digits text-sky-700 dark:text-sky-300 font-semibold">
+                    {formatToman(parsedAmount * 10)} ریال
+                  </span>
+                )}
+              </div>
+
+              {posMessage ? (
+                <p className="text-xs text-sky-700 dark:text-sky-300">{posMessage}</p>
+              ) : settings.posMode === 'manual' ? (
+                <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                  برای ارسال خودکار مبلغ به کارت‌خوان، از بخش تنظیمات حالت «شبکه PC-POS» یا «کابل USB» را فعال کنید.
+                </p>
+              ) : null}
+
+              <label className="block">
+                <span className="block text-[11px] text-slate-700 dark:text-slate-300 mb-1">
+                  شماره پیگیری پوز (اختیاری)
+                </span>
+                <input
+                  type="text"
+                  maxLength={SCHEMA_LIMITS.POS_REF_MAX}
+                  placeholder="مثلاً 4821"
+                  value={posRef}
+                  onChange={(e) => setPosRef(toEnglishDigits(e.target.value))}
+                  className="w-full bg-white dark:bg-black/45 border border-slate-300 dark:border-white/10 rounded-xl px-3 py-2 text-xs font-digits text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-sky-500"
+                />
+              </label>
+            </div>
+          ) : null}
+
+          {/* Card-to-Card Optional Reference Field (Only when card_to_card is active) */}
+          {!isDebt && !splitEnabled && activeMethod === 'card_to_card' ? (
+            <div className="space-y-2 bg-emerald-500/10 dark:bg-emerald-950/25 border border-emerald-500/35 rounded-xl p-3.5">
+              <label className="block">
+                <span className="block text-xs font-medium text-emerald-800 dark:text-emerald-200 mb-1.5">
+                  ۴ رقم آخر کارت یا شماره پیگیری (اختیاری)
+                </span>
+                <input
+                  type="text"
+                  maxLength={SCHEMA_LIMITS.POS_REF_MAX}
+                  placeholder="مثلاً 4821 یا کد پیگیری انتقال"
+                  value={posRef}
+                  onChange={(e) => setPosRef(toEnglishDigits(e.target.value))}
+                  className="w-full bg-white dark:bg-black/45 border border-emerald-400/50 dark:border-emerald-500/35 rounded-xl px-3 py-2 text-xs font-digits text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+                />
+              </label>
+            </div>
+          ) : null}
+
+          {/* Split POS / Card-to-Card optional ref */}
+          {splitEnabled && (posLeg > 0 || cardLeg > 0) ? (
+            <label className="block">
+              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                ۴ رقم آخر کارت یا شماره پیگیری (اختیاری)
+              </span>
+              <input
+                type="text"
+                maxLength={SCHEMA_LIMITS.POS_REF_MAX}
+                placeholder="مثلاً 4821"
+                value={posRef}
+                onChange={(e) => setPosRef(toEnglishDigits(e.target.value))}
+                className="w-full bg-white dark:bg-black/45 border border-slate-300 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-digits text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+              />
+            </label>
+          ) : null}
+
+          {/* Debtor Extra Fields */}
+          {isDebt || (splitEnabled && debtLeg > 0) ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block">
+                  <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">نام</span>
+                  <input
+                    type="text"
+                    required
+                    maxLength={SCHEMA_LIMITS.FIRST_NAME_MAX}
+                    value={firstName}
+                    onChange={(e) => setFirstName(e.target.value)}
+                    className="w-full bg-white dark:bg-black/45 border border-slate-300 dark:border-white/15 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-amber-500"
+                  />
+                </label>
+                <label className="block">
+                  <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
+                    نام خانوادگی
+                  </span>
+                  <input
+                    type="text"
+                    required
+                    maxLength={SCHEMA_LIMITS.LAST_NAME_MAX}
+                    value={lastName}
+                    onChange={(e) => setLastName(e.target.value)}
+                    className="w-full bg-white dark:bg-black/45 border border-slate-300 dark:border-white/15 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-amber-500"
+                  />
+                </label>
+              </div>
+              <label className="block">
+                <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
+                  شماره تلفن
+                </span>
+                <input
+                  type="tel"
+                  required
+                  maxLength={SCHEMA_LIMITS.PHONE_MAX}
+                  placeholder="09123456789"
+                  value={phone}
+                  onChange={(e) => setPhone(toEnglishDigits(e.target.value))}
+                  className="w-full bg-white dark:bg-black/45 border border-slate-300 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-digits text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-amber-500"
+                />
+              </label>
+              <div className="rounded-xl bg-emerald-500/10 dark:bg-emerald-950/25 border border-emerald-500/30 px-3 py-2 space-y-1">
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-emerald-900 dark:text-emerald-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={addToCreditAccount}
+                    onChange={(e) => setAddToCreditAccount(e.target.checked)}
+                    className="rounded border-emerald-500/60 text-emerald-600 focus:ring-emerald-500"
+                  />
+                  <span>افزودن به حساب اعتباری مشتری</span>
+                </label>
+                {matchedCustomer ? (
+                  <div className="text-[11px] text-slate-600 dark:text-slate-300 pr-5 font-digits">
+                    مانده فعلی «{matchedCustomer.name}»:{' '}
+                    {(matchedCustomer.accountBalance || 0) < 0 ? (
+                      <span className="font-bold text-amber-700 dark:text-amber-300">
+                        بدهکار {formatToman(Math.abs(matchedCustomer.accountBalance || 0))} ت
+                      </span>
+                    ) : (matchedCustomer.accountBalance || 0) > 0 ? (
+                      <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                        اعتبار +{formatToman(matchedCustomer.accountBalance || 0)} ت
+                      </span>
+                    ) : (
+                      <span className="text-slate-500 dark:text-slate-400">تسویه‌شده</span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400 pr-5">
+                    در صورت نبودن پروفایل، حساب اعتباری به‌طور خودکار ایجاد می‌شود.
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          <label className="block">
+            <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              توضیحات (اختیاری)
+            </span>
+            <input
+              type="text"
+              maxLength={SCHEMA_LIMITS.TX_NOTE_MAX}
+              placeholder="یادداشت کوتاه..."
+              value={note}
+              onChange={(e) => setNote(e.target.value)}
+              className="w-full bg-white dark:bg-black/45 border border-slate-300 dark:border-white/10 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+            />
+          </label>
+
+          {errorMsg ? (
+            <div className="text-xs text-red-700 dark:text-red-400 bg-red-500/15 dark:bg-red-950/40 border border-red-500/35 rounded-xl px-3 py-2">
+              {errorMsg}
+            </div>
+          ) : null}
+
+          {/* Printable / Copyable Customer Receipt Drawer */}
+          <div className="space-y-2 pt-1 border-t border-slate-200/80 dark:border-white/10">
+            <button
+              type="button"
+              onClick={() => setShowReceipt((v) => !v)}
+              className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-slate-100/90 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/15 text-xs font-bold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
+            >
+              <ReceiptText className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              <span>{showReceipt ? 'بستن خلاصه رسید مشتری' : 'چاپ رسید / خلاصه برای مشتری'}</span>
+            </button>
+
+            {showReceipt ? (
+              <div className="space-y-2">
+                <div
+                  id="mrfifa-printable-receipt"
+                  className="rounded-xl bg-white dark:bg-black/60 border border-slate-300 dark:border-white/20 p-3.5 text-xs text-slate-900 dark:text-slate-100 space-y-2"
+                >
+                  <div className="flex items-center justify-between border-b border-dashed border-slate-300 dark:border-white/20 pb-2">
+                    <span className="font-black tracking-wide text-sm">MRFIFA GAME</span>
+                    <span className="font-digits font-bold text-slate-600 dark:text-slate-300">
+                      دستگاه {request.station.stationNumber}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-slate-600 dark:text-slate-400">
+                    <span>تاریخ: <span className="font-digits">{stamp.jalaliDate}</span></span>
+                    <span>ساعت: <span className="font-digits">{stamp.jalaliTime}</span></span>
+                  </div>
+                  {request.station.customerName?.trim() ? (
+                    <div className="text-[11px] text-slate-700 dark:text-slate-300">
+                      نام مشتری: <span className="font-bold">{request.station.customerName.trim()}</span>
+                    </div>
+                  ) : null}
+                  <div className="border-t border-dashed border-slate-300 dark:border-white/20 pt-2 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span>
+                        نفر اول (<span className="font-digits">{request.station.controllers}</span> دسته ·{' '}
+                        <span className="font-digits">{formatDurationHMS(request.elapsedSeconds)}</span>)
+                      </span>
+                      <span className="font-digits font-bold">{formatToman(request.liveAmount)} ت</span>
+                    </div>
+                    {coAmt > 0 || coSecs > 0 ? (
+                      <div className="flex items-center justify-between">
+                        <span>
+                          نفر دوم / هم‌بازی (<span className="font-digits">{formatDurationHMS(coSecs)}</span>)
+                        </span>
+                        <span className="font-digits font-bold">{formatToman(coAmt)} ت</span>
+                      </div>
+                    ) : null}
+                    {extraAmt > 0 ? (
+                      <div className="flex items-center justify-between">
+                        <span>
+                          وقت اضافه (<span className="font-digits">{extraCount}</span> دست)
+                        </span>
+                        <span className="font-digits font-bold">{formatToman(extraAmt)} ت</span>
+                      </div>
+                    ) : null}
+                    {buffetAmt > 0 ? (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate">
+                          بوفه ({request.station.buffetSummary || 'سفارش'})
+                        </span>
+                        <span className="font-digits font-bold shrink-0">{formatToman(buffetAmt)} ت</span>
+                      </div>
+                    ) : null}
+                    {redeemFreeHour && discountBreakdown.freeDisc > 0 ? (
+                      <div className="flex items-center justify-between text-amber-700 dark:text-amber-300">
+                        <span>۱ ساعت رایگان وفاداری</span>
+                        <span className="font-digits font-bold">
+                          -{formatToman(discountBreakdown.freeDisc)} ت
+                        </span>
+                      </div>
+                    ) : null}
+                    {discountBreakdown.manualDisc > 0 ? (
+                      <div className="flex items-center justify-between text-emerald-700 dark:text-emerald-400">
+                        <span>
+                          تخفیف{discountType === 'percent' ? ` (${discountInput}%)` : ''}
+                        </span>
+                        <span className="font-digits font-bold">
+                          -{formatToman(discountBreakdown.manualDisc)} ت
+                        </span>
+                      </div>
+                    ) : null}
+                  </div>
+                  <div className="border-t border-dashed border-slate-300 dark:border-white/20 pt-2 space-y-1">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold">
+                        روش پرداخت:{' '}
+                        {isDebt
+                          ? 'بدهکار'
+                          : splitEnabled
+                            ? 'ترکیبی'
+                            : getPaymentMethodLabel(activeMethod)}
+                        {posRef.trim() ? ` (${posRef.trim()})` : ''}
+                      </span>
+                      <span className="font-digits text-sm font-black text-emerald-700 dark:text-emerald-400">
+                        {formatToman(parsedAmount)} تومان
+                      </span>
+                    </div>
+                    {splitEnabled ? (
+                      <div className="flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-slate-600 dark:text-slate-300 font-digits">
+                        {cashLeg > 0 ? <span>نقدی: {formatToman(cashLeg)} ت</span> : null}
+                        {posLeg > 0 ? <span>پوز: {formatToman(posLeg)} ت</span> : null}
+                        {cardLeg > 0 ? <span>کارت: {formatToman(cardLeg)} ت</span> : null}
+                        {debtLeg > 0 ? <span>بدهکار: {formatToman(debtLeg)} ت</span> : null}
+                      </div>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleCopyReceipt}
+                    className="inline-flex items-center justify-center gap-1 py-2 px-2 rounded-xl bg-slate-200/80 dark:bg-white/10 hover:bg-slate-300 dark:hover:bg-white/15 text-[11px] font-bold text-slate-800 dark:text-white cursor-pointer"
+                  >
+                    {copiedReceipt ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5 shrink-0" />
+                    )}
+                    <span className="truncate">{copiedReceipt ? 'کپی شد!' : 'کپی رسید'}</span>
+                  </button>
+                  <a
+                    href={buildWhatsAppShareUrl(
+                      phone || customerPhone || matchedCustomer?.phone || '',
+                      buildReceiptText(),
+                    )}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center justify-center gap-1 py-2 px-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-[11px] font-bold text-white"
+                  >
+                    <MessageCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">واتساپ</span>
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() => window.print()}
+                    className="inline-flex items-center justify-center gap-1 py-2 px-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-[11px] font-bold text-white cursor-pointer"
+                  >
+                    <Printer className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">چاپ</span>
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="flex items-center gap-2 pt-2">
+            <button
+              type="submit"
+              disabled={submitting || (splitEnabled && parsedAmount > 0 && splitRemaining !== 0)}
+              className={`flex-1 inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-sm font-bold text-white transition-all active:scale-95 cursor-pointer disabled:opacity-60 ${
+                isDebt
+                  ? 'bg-amber-600 hover:bg-amber-500'
+                  : 'bg-emerald-600 hover:bg-emerald-500'
+              }`}
+            >
+              {submitting ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4" />
+              )}
+              <span>
+                {isDebt
+                  ? 'ثبت در لیست بدهکاران'
+                  : splitEnabled
+                    ? 'تایید پرداخت ترکیبی'
+                    : activeMethod === 'pos'
+                      ? 'تایید و ثبت در پوز'
+                      : activeMethod === 'card_to_card'
+                        ? 'تایید تسویه کارت به کارت'
+                        : 'تایید تسویه نقدی'}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2.5 rounded-xl bg-slate-200/80 dark:bg-white/5 hover:bg-slate-300 dark:hover:bg-white/10 border border-slate-300 dark:border-white/10 text-xs font-medium text-slate-700 dark:text-slate-300 transition-colors cursor-pointer"
+            >
+              انصراف
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};

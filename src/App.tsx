@@ -1,0 +1,5714 @@
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
+import {
+  ArrowRight,
+  BellRing,
+  CheckCircle2,
+  ClipboardList,
+  Clock,
+  Coffee,
+  Gamepad2,
+  Loader2,
+  Lock,
+  LogIn,
+  LogOut,
+  MonitorSmartphone,
+  Moon,
+  Palette,
+  Settings,
+  ShieldAlert,
+  Sun,
+  Wallet,
+  WifiOff,
+  X,
+  Zap,
+} from 'lucide-react';
+import {
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+} from './firebase';
+import {
+  ACCENT_COLOR_PRESETS,
+  BACKGROUND_COLOR_PRESETS,
+  BRAND_FONT_OPTIONS,
+  BRAND_SIZE_OPTIONS,
+  buildTournamentBracket,
+  createDefaultCoPlayer,
+  createInitialStations,
+  DEFAULT_SHOP_SETTINGS,
+  SCHEMA_LIMITS,
+  SHOP_ICON_PATH,
+  SURFACE_THEMES,
+  UI_FONT_EN_OPTIONS,
+  UI_FONT_FA_OPTIONS,
+  getPaymentMethodLabel,
+  normalizePaymentMethod,
+  type ActivityAlert,
+  type AlarmSoundType,
+  type AlertCategory,
+  type BuffetMenuItem,
+  type CoPlayerState,
+  type CoffeeOrderPaymentStatus,
+  type CoffeeOrderRecord,
+  type CoffeeOrderStatus,
+  type ControllerCount,
+  type CreditEntryType,
+  type CreditLedgerEntry,
+  type CustomerRecord,
+  type DebtorRecord,
+  type ExpenseCategory,
+  type ExpenseRecord,
+  type PaymentMethod,
+  type RoundingMode,
+  type RoundingStep,
+  type SessionMode,
+  type ShiftClosingRecord,
+  type ShopSettings,
+  type StationState,
+  type SurfaceThemeId,
+  type TournamentMatch,
+  type TournamentRecord,
+  type TournamentStatus,
+  type TransactionRecord,
+  type WaitlistEntry,
+} from './types/gamenet';
+import {
+  formatToman,
+  getJalaliStamp,
+  toEnglishDigits,
+} from './utils/jalali';
+import {
+  LOCAL_KEYS,
+  clampBoundedRate,
+  exportFullBackupJson,
+  isValidBrandFontId,
+  isValidBrandSizeId,
+  isValidColorMode,
+  isValidRoundingMode,
+  isValidRoundingStep,
+  isValidUiFontEn,
+  isValidUiFontFa,
+  migrateRatesAndFont,
+  normalizeBackgroundId,
+  persistAllDomainsDual,
+  persistDualJson,
+  persistDualString,
+  readAllIndexedDb,
+  readLocalJson,
+  safeSetLocalStorage,
+  sanitizeAlerts,
+  sanitizeBuffetCart,
+  sanitizeBuffetPrices,
+  sanitizeCoPlayer,
+  sanitizeCoffeeOrders,
+  sanitizeColorHex,
+  sanitizeCreditLedger,
+  sanitizeCustomers,
+  sanitizeDebtors,
+  sanitizeExpenses,
+  sanitizeSettings,
+  sanitizeShiftClosings,
+  sanitizeStations,
+  sanitizeTournaments,
+  sanitizeTransactions,
+  sanitizeWaitlist,
+  type LastBackupRecord,
+  type PersistedAppData,
+} from './utils/localPersistence';
+import { playActionChime, playEndAlarm, playWarningBeep } from './utils/sound';
+import { getContrastTextColor, hexToRgba } from './utils/theme';
+import {
+  isValidFirestoreDocId,
+  syncWorkspaceCollectionsToCloud,
+} from './utils/cloudSyncHelpers';
+import { loadActiveFonts } from './utils/fontLoader';
+import { useNetworkDiagnostics } from './hooks/useNetworkDiagnostics';
+import { ArenaBackdrop } from './components/ArenaBackdrop';
+import {
+  ConsoleCard,
+  computeCoPlayerMetrics,
+  computeLiveSessionMetrics,
+} from './components/ConsoleCard';
+import type {
+  CheckoutLoyaltyPayload,
+  CheckoutRequest,
+  SplitPaymentParams,
+} from './components/CheckoutModal';
+import type { SettingsTabId } from './components/SettingsPanel';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import {
+  BuffetFloatingCart,
+  getMenuCatalogWithPrices,
+  summarizeCartItems,
+} from './components/BuffetFloatingCart';
+import { DailyRevenueCard } from './components/DailyRevenueCard';
+
+const CheckoutModal = lazy(() =>
+  import('./components/CheckoutModal').then((m) => ({ default: m.CheckoutModal })),
+);
+const SettingsPanel = lazy(() =>
+  import('./components/SettingsPanel').then((m) => ({ default: m.SettingsPanel })),
+);
+const SyncModal = lazy(() =>
+  import('./components/SyncModal').then((m) => ({ default: m.SyncModal })),
+);
+const BuffetPanel = lazy(() =>
+  import('./components/BuffetPanel').then((m) => ({ default: m.BuffetPanel })),
+);
+const ManagerAuthModal = lazy(() =>
+  import('./components/ManagerAuthModal').then((m) => ({ default: m.ManagerAuthModal })),
+);
+const StationBuffetModal = lazy(() =>
+  import('./components/StationBuffetModal').then((m) => ({ default: m.StationBuffetModal })),
+);
+const TransferStationModal = lazy(() =>
+  import('./components/TransferStationModal').then((m) => ({
+    default: m.TransferStationModal,
+  })),
+);
+const ToolsHubModal = lazy(() =>
+  import('./components/ToolsHubModal').then((m) => ({ default: m.ToolsHubModal })),
+);
+const CreditAccountsModal = lazy(() =>
+  import('./components/CreditAccountsModal').then((m) => ({
+    default: m.CreditAccountsModal,
+  })),
+);
+
+function detectInitialLiteMode(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const saved = localStorage.getItem(LOCAL_KEYS.LITE_MODE);
+    if (saved === '1') return true;
+    if (saved === '0') return false;
+  } catch {
+    // Ignore storage read error
+  }
+  const nav = navigator as Navigator & { deviceMemory?: number };
+  const lowCores = typeof nav.hardwareConcurrency === 'number' && nav.hardwareConcurrency <= 4;
+  const lowRam = typeof nav.deviceMemory === 'number' && nav.deviceMemory <= 3;
+  const reducedMotion =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  return Boolean(lowRam || reducedMotion || (lowCores && /android|mobile/i.test(nav.userAgent)));
+}
+
+const ViewLoadingFallback: React.FC = () => (
+  <div className="flex items-center justify-center gap-2 py-20 text-xs font-semibold text-slate-600 dark:text-slate-300">
+    <Loader2 className="w-4 h-4 animate-spin text-emerald-500" />
+    <span>در حال بارگذاری...</span>
+  </div>
+);
+
+type ActiveView = 'main' | 'buffet' | 'settings';
+
+function serializeCoPlayerPayload(cp?: CoPlayerState) {
+  const clean = sanitizeCoPlayer(cp);
+  return {
+    status: clean.status,
+    mode: clean.mode,
+    startTimeMs: clean.startTimeMs,
+    targetEndTimeMs: clean.targetEndTimeMs,
+    durationMinutes: clean.durationMinutes,
+    isPaused: clean.isPaused,
+    pausedAtMs: clean.pausedAtMs,
+    accumulatedPausedMs: clean.accumulatedPausedMs,
+    customerName: clean.customerName.slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+  };
+}
+
+function getOrCreateLocalDeviceId(): string {
+  if (typeof window === 'undefined') return 'dev_server';
+  const existing = localStorage.getItem(LOCAL_KEYS.DEVICE_ID);
+  if (existing && /^[a-zA-Z0-9_-]{6,64}$/.test(existing)) return existing;
+  const generated = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  safeSetLocalStorage(LOCAL_KEYS.DEVICE_ID, generated);
+  return generated;
+}
+
+function getOrDetectDeviceLabel(): string {
+  if (typeof window === 'undefined') return 'سیستم کامپیوتر مغازه';
+  const saved = localStorage.getItem(LOCAL_KEYS.DEVICE_LABEL)?.trim();
+  if (saved) return saved.slice(0, SCHEMA_LIMITS.DEVICE_LABEL_MAX);
+  const isMobile =
+    /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(
+      navigator.userAgent,
+    ) || window.innerWidth < 768;
+  const detected = isMobile ? 'گوشی مدیر' : 'سیستم کامپیوتر مغازه';
+  safeSetLocalStorage(LOCAL_KEYS.DEVICE_LABEL, detected);
+  return detected;
+}
+
+function buildFirestoreSettingsPayload(ownerId: string, src: ShopSettings) {
+  const posMode =
+    src.posMode === 'local-bridge' || src.posMode === 'web-serial'
+      ? src.posMode
+      : 'manual';
+  const surfaceTheme: SurfaceThemeId =
+    src.surfaceTheme && Object.prototype.hasOwnProperty.call(SURFACE_THEMES, src.surfaceTheme)
+      ? src.surfaceTheme
+      : DEFAULT_SHOP_SETTINGS.surfaceTheme;
+
+  return {
+    ownerId,
+    rate2Controllers: clampBoundedRate(
+      src.rate2Controllers,
+      DEFAULT_SHOP_SETTINGS.rate2Controllers,
+    ),
+    rate3Controllers: clampBoundedRate(
+      src.rate3Controllers,
+      DEFAULT_SHOP_SETTINGS.rate3Controllers,
+    ),
+    rate4Controllers: clampBoundedRate(
+      src.rate4Controllers,
+      DEFAULT_SHOP_SETTINGS.rate4Controllers,
+    ),
+    overtimeRatePerHour: clampBoundedRate(
+      src.overtimeRatePerHour,
+      DEFAULT_SHOP_SETTINGS.overtimeRatePerHour,
+    ),
+    extraRoundPrice: clampBoundedRate(
+      src.extraRoundPrice,
+      DEFAULT_SHOP_SETTINGS.extraRoundPrice,
+    ),
+    coPlayerRatePerHour: clampBoundedRate(
+      src.coPlayerRatePerHour,
+      DEFAULT_SHOP_SETTINGS.coPlayerRatePerHour,
+    ),
+    roundingStep: isValidRoundingStep(src.roundingStep)
+      ? src.roundingStep
+      : DEFAULT_SHOP_SETTINGS.roundingStep,
+    dailyCostPerConsole: clampBoundedRate(
+      src.dailyCostPerConsole,
+      DEFAULT_SHOP_SETTINGS.dailyCostPerConsole,
+    ),
+    posMode,
+    posEndpoint: String(src.posEndpoint ?? '').slice(0, SCHEMA_LIMITS.POS_ENDPOINT_MAX),
+    soundEnabled: Boolean(src.soundEnabled),
+    themeColor: sanitizeColorHex(src.themeColor, DEFAULT_SHOP_SETTINGS.themeColor),
+    surfaceTheme,
+    backgroundId: normalizeBackgroundId(src.backgroundId),
+    bgColor: sanitizeColorHex(
+      src.bgColor,
+      DEFAULT_SHOP_SETTINGS.bgColor || '#080d14',
+    ),
+    brandColor: sanitizeColorHex(src.brandColor, DEFAULT_SHOP_SETTINGS.brandColor),
+    brandFont: isValidBrandFontId(src.brandFont)
+      ? src.brandFont
+      : DEFAULT_SHOP_SETTINGS.brandFont,
+    brandSize: isValidBrandSizeId(src.brandSize)
+      ? src.brandSize
+      : DEFAULT_SHOP_SETTINGS.brandSize,
+    uiFontFa: isValidUiFontFa(src.uiFontFa)
+      ? src.uiFontFa
+      : DEFAULT_SHOP_SETTINGS.uiFontFa,
+    uiFontEn: isValidUiFontEn(src.uiFontEn)
+      ? src.uiFontEn
+      : DEFAULT_SHOP_SETTINGS.uiFontEn,
+    coOwnerEmail: String(src.coOwnerEmail || '')
+      .trim()
+      .toLowerCase()
+      .slice(0, SCHEMA_LIMITS.CO_OWNER_EMAIL_MAX),
+    tamperAlertsEnabled: Boolean(src.tamperAlertsEnabled ?? true),
+    colorMode: isValidColorMode(src.colorMode)
+      ? src.colorMode
+      : DEFAULT_SHOP_SETTINGS.colorMode,
+    statsPinHash: String(src.statsPinHash || '').slice(0, 128),
+    loyaltyHoursTarget: Math.max(
+      SCHEMA_LIMITS.LOYALTY_HOURS_MIN,
+      Math.min(
+        SCHEMA_LIMITS.LOYALTY_HOURS_MAX,
+        Math.round(
+          Number(src.loyaltyHoursTarget) ||
+            DEFAULT_SHOP_SETTINGS.loyaltyHoursTarget ||
+            10,
+        ),
+      ),
+    ),
+    updatedAt: serverTimestamp(),
+  };
+}
+
+export default function App() {
+  const [activeView, setActiveView] = useState<ActiveView>('main');
+  const [settingsInitialTab, setSettingsInitialTab] =
+    useState<SettingsTabId>('general');
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [authBusy, setAuthBusy] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [showThemePicker, setShowThemePicker] = useState<boolean>(false);
+  const [showSyncModal, setShowSyncModal] = useState<boolean>(false);
+  const [showToolsModal, setShowToolsModal] = useState<boolean>(false);
+  const [showCreditModal, setShowCreditModal] = useState<boolean>(false);
+  const [localDeviceId] = useState<string>(() => getOrCreateLocalDeviceId());
+  const [localDeviceLabel, setLocalDeviceLabel] = useState<string>(() =>
+    getOrDetectDeviceLabel(),
+  );
+  const [linkedShopId, setLinkedShopId] = useState<string>(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      const fromUrl = params.get('shop')?.trim();
+      if (fromUrl && /^[a-zA-Z0-9_-]{1,128}$/.test(fromUrl)) {
+        localStorage.setItem(LOCAL_KEYS.LINKED_SHOP, fromUrl);
+        return fromUrl;
+      }
+      return localStorage.getItem(LOCAL_KEYS.LINKED_SHOP) || '';
+    }
+    return '';
+  });
+
+  const [settings, setSettings] = useState<ShopSettings>(() =>
+    sanitizeSettings(readLocalJson(LOCAL_KEYS.SETTINGS, DEFAULT_SHOP_SETTINGS)),
+  );
+  const [customBgImage, setCustomBgImage] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    try {
+      return localStorage.getItem(LOCAL_KEYS.CUSTOM_BG_IMAGE) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [stations, setStations] = useState<StationState[]>(() =>
+    sanitizeStations(readLocalJson(LOCAL_KEYS.STATIONS, createInitialStations())),
+  );
+  const [transactions, setTransactions] = useState<TransactionRecord[]>(() =>
+    sanitizeTransactions(readLocalJson(LOCAL_KEYS.TRANSACTIONS, [])),
+  );
+  const [debtors, setDebtors] = useState<DebtorRecord[]>(() =>
+    sanitizeDebtors(readLocalJson(LOCAL_KEYS.DEBTORS, [])),
+  );
+  const [alerts, setAlerts] = useState<ActivityAlert[]>(() =>
+    sanitizeAlerts(readLocalJson(LOCAL_KEYS.ALERTS, [])),
+  );
+  const [buffetCart, setBuffetCart] = useState<Record<string, number>>(() =>
+    sanitizeBuffetCart(readLocalJson(LOCAL_KEYS.BUFFET_CART, {})),
+  );
+  const [buffetPriceOverrides, setBuffetPriceOverrides] = useState<
+    Record<string, number>
+  >(() => sanitizeBuffetPrices(readLocalJson(LOCAL_KEYS.BUFFET_PRICES, {})));
+  const [coffeeOrders, setCoffeeOrders] = useState<CoffeeOrderRecord[]>(() =>
+    sanitizeCoffeeOrders(readLocalJson(LOCAL_KEYS.COFFEE_ORDERS, [])),
+  );
+  const [waitlist, setWaitlist] = useState<WaitlistEntry[]>(() =>
+    sanitizeWaitlist(readLocalJson(LOCAL_KEYS.WAITLIST, [])),
+  );
+  const [customers, setCustomers] = useState<CustomerRecord[]>(() =>
+    sanitizeCustomers(readLocalJson(LOCAL_KEYS.CUSTOMERS, [])),
+  );
+  const [expenses, setExpenses] = useState<ExpenseRecord[]>(() =>
+    sanitizeExpenses(readLocalJson(LOCAL_KEYS.EXPENSES, [])),
+  );
+  const [shiftClosings, setShiftClosings] = useState<ShiftClosingRecord[]>(() =>
+    sanitizeShiftClosings(readLocalJson(LOCAL_KEYS.SHIFT_CLOSINGS, [])),
+  );
+  const [tournaments, setTournaments] = useState<TournamentRecord[]>(() =>
+    sanitizeTournaments(readLocalJson(LOCAL_KEYS.TOURNAMENTS, [])),
+  );
+  const [creditLedger, setCreditLedger] = useState<CreditLedgerEntry[]>(() =>
+    sanitizeCreditLedger(readLocalJson(LOCAL_KEYS.CREDIT_LEDGER, [])),
+  );
+  const [idbReady, setIdbReady] = useState<boolean>(false);
+  const [selectedBuffetStation, setSelectedBuffetStation] = useState<
+    1 | 2 | 3 | 4
+  >(1);
+  const [liveToastAlerts, setLiveToastAlerts] = useState<ActivityAlert[]>([]);
+  const [unreadAlertsCount, setUnreadAlertsCount] = useState<number>(0);
+
+  const [checkoutReq, setCheckoutReq] = useState<CheckoutRequest | null>(null);
+  const [buffetModalStationNumber, setBuffetModalStationNumber] = useState<
+    1 | 2 | 3 | 4 | null
+  >(null);
+  const [transferSourceStationNumber, setTransferSourceStationNumber] =
+    useState<1 | 2 | 3 | 4 | null>(null);
+  const [managerUnlocked, setManagerUnlocked] = useState<boolean>(false);
+  const [managerAuthPrompt, setManagerAuthPrompt] = useState<{
+    action: 'settings' | 'signout';
+    targetTab?: SettingsTabId;
+    title: string;
+  } | null>(null);
+  const lastAlarmPingRef = useRef<Record<number, number>>({});
+  const fiveMinBeepRef = useRef<Record<string, boolean>>({});
+  const autoOpenedAlarmRef = useRef<Record<string, boolean>>({});
+  const migratedUidRef = useRef<string | null>(null);
+  const settingsRef = useRef<ShopSettings>(settings);
+  const stationsRef = useRef<StationState[]>(stations);
+  const customersRef = useRef<CustomerRecord[]>(customers);
+  const creditLedgerRef = useRef<CreditLedgerEntry[]>(creditLedger);
+  const buffetPriceOverridesRef = useRef<Record<string, number>>(buffetPriceOverrides);
+  const [liteMode, setLiteMode] = useState<boolean>(() => detectInitialLiteMode());
+  const toggleLiteMode = useCallback(() => {
+    setLiteMode((prev) => {
+      const next = !prev;
+      safeSetLocalStorage(LOCAL_KEYS.LITE_MODE, next ? '1' : '0');
+      return next;
+    });
+  }, []);
+  const keepAwakeSupported =
+    typeof navigator !== 'undefined' && 'wakeLock' in navigator;
+  const [keepAwake, setKeepAwake] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(LOCAL_KEYS.KEEP_AWAKE) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleKeepAwake = useCallback(() => {
+    setKeepAwake((prev) => {
+      const next = !prev;
+      safeSetLocalStorage(LOCAL_KEYS.KEEP_AWAKE, next ? '1' : '0');
+      return next;
+    });
+  }, []);
+  const [lastBackupAt, setLastBackupAt] = useState<LastBackupRecord | null>(() => {
+    const saved = readLocalJson<Partial<LastBackupRecord> | null>(
+      LOCAL_KEYS.LAST_BACKUP_AT,
+      null,
+    );
+    if (
+      saved &&
+      typeof saved.timestampMs === 'number' &&
+      saved.timestampMs > 0 &&
+      typeof saved.jalaliDate === 'string' &&
+      typeof saved.jalaliTime === 'string'
+    ) {
+      return {
+        timestampMs: saved.timestampMs,
+        jalaliDate: saved.jalaliDate,
+        jalaliTime: saved.jalaliTime,
+      };
+    }
+    return null;
+  });
+  const inFlightCreditTokensRef = useRef<Set<string>>(new Set());
+  const transferLockRef = useRef<boolean>(false);
+  const quickBgSaveTimerRef = useRef<number | null>(null);
+  const initialAlertsLoadedRef = useRef<boolean>(false);
+  const seenAlertIdsRef = useRef<Set<string>>(new Set());
+  const listenerAttachedAtRef = useRef<number>(Date.now());
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('lite-mode', liteMode);
+  }, [liteMode]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
+    stationsRef.current = stations;
+  }, [stations]);
+
+  useEffect(() => {
+    customersRef.current = customers;
+  }, [customers]);
+
+  useEffect(() => {
+    creditLedgerRef.current = creditLedger;
+  }, [creditLedger]);
+
+  useEffect(() => {
+    buffetPriceOverridesRef.current = buffetPriceOverrides;
+  }, [buffetPriceOverrides]);
+
+  // Recover from IndexedDB on startup if any LocalStorage key was cleared or overflowed
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const idb = await readAllIndexedDb();
+      if (!active) return;
+
+      const missingInLs = (key: string) => {
+        try {
+          return localStorage.getItem(key) === null;
+        } catch {
+          return true;
+        }
+      };
+
+      if (missingInLs(LOCAL_KEYS.SETTINGS) && idb[LOCAL_KEYS.SETTINGS] !== undefined) {
+        const recovered = sanitizeSettings(idb[LOCAL_KEYS.SETTINGS]);
+        setSettings(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.SETTINGS, JSON.stringify(recovered));
+      }
+      if (missingInLs(LOCAL_KEYS.STATIONS) && idb[LOCAL_KEYS.STATIONS] !== undefined) {
+        const recovered = sanitizeStations(idb[LOCAL_KEYS.STATIONS]);
+        setStations(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.STATIONS, JSON.stringify(recovered));
+      }
+      if (
+        missingInLs(LOCAL_KEYS.TRANSACTIONS) &&
+        idb[LOCAL_KEYS.TRANSACTIONS] !== undefined
+      ) {
+        const recovered = sanitizeTransactions(idb[LOCAL_KEYS.TRANSACTIONS]);
+        setTransactions(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.TRANSACTIONS, JSON.stringify(recovered));
+      }
+      if (missingInLs(LOCAL_KEYS.DEBTORS) && idb[LOCAL_KEYS.DEBTORS] !== undefined) {
+        const recovered = sanitizeDebtors(idb[LOCAL_KEYS.DEBTORS]);
+        setDebtors(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.DEBTORS, JSON.stringify(recovered));
+      }
+      if (missingInLs(LOCAL_KEYS.ALERTS) && idb[LOCAL_KEYS.ALERTS] !== undefined) {
+        const recovered = sanitizeAlerts(idb[LOCAL_KEYS.ALERTS]);
+        setAlerts(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.ALERTS, JSON.stringify(recovered));
+      }
+      if (
+        missingInLs(LOCAL_KEYS.BUFFET_CART) &&
+        idb[LOCAL_KEYS.BUFFET_CART] !== undefined
+      ) {
+        const recovered = sanitizeBuffetCart(idb[LOCAL_KEYS.BUFFET_CART]);
+        setBuffetCart(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.BUFFET_CART, JSON.stringify(recovered));
+      }
+      if (
+        missingInLs(LOCAL_KEYS.BUFFET_PRICES) &&
+        idb[LOCAL_KEYS.BUFFET_PRICES] !== undefined
+      ) {
+        const recovered = sanitizeBuffetPrices(idb[LOCAL_KEYS.BUFFET_PRICES]);
+        setBuffetPriceOverrides(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.BUFFET_PRICES, JSON.stringify(recovered));
+      }
+      if (
+        missingInLs(LOCAL_KEYS.COFFEE_ORDERS) &&
+        idb[LOCAL_KEYS.COFFEE_ORDERS] !== undefined
+      ) {
+        const recovered = sanitizeCoffeeOrders(idb[LOCAL_KEYS.COFFEE_ORDERS]);
+        setCoffeeOrders(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.COFFEE_ORDERS, JSON.stringify(recovered));
+      }
+      if (missingInLs(LOCAL_KEYS.WAITLIST) && idb[LOCAL_KEYS.WAITLIST] !== undefined) {
+        const recovered = sanitizeWaitlist(idb[LOCAL_KEYS.WAITLIST]);
+        setWaitlist(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.WAITLIST, JSON.stringify(recovered));
+      }
+      if (missingInLs(LOCAL_KEYS.CUSTOMERS) && idb[LOCAL_KEYS.CUSTOMERS] !== undefined) {
+        const recovered = sanitizeCustomers(idb[LOCAL_KEYS.CUSTOMERS]);
+        setCustomers(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.CUSTOMERS, JSON.stringify(recovered));
+      }
+      if (missingInLs(LOCAL_KEYS.EXPENSES) && idb[LOCAL_KEYS.EXPENSES] !== undefined) {
+        const recovered = sanitizeExpenses(idb[LOCAL_KEYS.EXPENSES]);
+        setExpenses(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.EXPENSES, JSON.stringify(recovered));
+      }
+      if (
+        missingInLs(LOCAL_KEYS.SHIFT_CLOSINGS) &&
+        idb[LOCAL_KEYS.SHIFT_CLOSINGS] !== undefined
+      ) {
+        const recovered = sanitizeShiftClosings(idb[LOCAL_KEYS.SHIFT_CLOSINGS]);
+        setShiftClosings(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.SHIFT_CLOSINGS, JSON.stringify(recovered));
+      }
+      if (
+        missingInLs(LOCAL_KEYS.TOURNAMENTS) &&
+        idb[LOCAL_KEYS.TOURNAMENTS] !== undefined
+      ) {
+        const recovered = sanitizeTournaments(idb[LOCAL_KEYS.TOURNAMENTS]);
+        setTournaments(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.TOURNAMENTS, JSON.stringify(recovered));
+      }
+      if (
+        missingInLs(LOCAL_KEYS.CREDIT_LEDGER) &&
+        idb[LOCAL_KEYS.CREDIT_LEDGER] !== undefined
+      ) {
+        const recovered = sanitizeCreditLedger(idb[LOCAL_KEYS.CREDIT_LEDGER]);
+        setCreditLedger(recovered);
+        safeSetLocalStorage(LOCAL_KEYS.CREDIT_LEDGER, JSON.stringify(recovered));
+      }
+      if (
+        missingInLs(LOCAL_KEYS.CUSTOM_BG_IMAGE) &&
+        typeof idb[LOCAL_KEYS.CUSTOM_BG_IMAGE] === 'string' &&
+        (idb[LOCAL_KEYS.CUSTOM_BG_IMAGE] as string).startsWith('data:image/')
+      ) {
+        const recoveredImg = idb[LOCAL_KEYS.CUSTOM_BG_IMAGE] as string;
+        setCustomBgImage(recoveredImg);
+        safeSetLocalStorage(LOCAL_KEYS.CUSTOM_BG_IMAGE, recoveredImg);
+      }
+
+      setIdbReady(true);
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (liveToastAlerts.length === 0) return;
+    const timer = window.setTimeout(() => {
+      setLiveToastAlerts([]);
+    }, 22000);
+    return () => window.clearTimeout(timer);
+  }, [liveToastAlerts]);
+
+  useEffect(() => {
+    if (!authError) return;
+    const timer = window.setTimeout(() => setAuthError(null), 7000);
+    return () => window.clearTimeout(timer);
+  }, [authError]);
+
+  useEffect(() => {
+    const syncClock = () => setNowMs(Date.now());
+    const id = window.setInterval(syncClock, 1000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        syncClock();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', syncClock);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', syncClock);
+    };
+  }, []);
+
+  const stationActivitySummary = useMemo(() => {
+    let activeCount = 0;
+    const alarmNumbers: number[] = [];
+    for (const st of stations) {
+      const mainActive = st.status !== 'idle';
+      const coActive = st.coPlayer?.status !== 'idle';
+      if (mainActive || coActive) {
+        activeCount += 1;
+      }
+      if (st.status === 'alarm' || st.coPlayer?.status === 'alarm') {
+        alarmNumbers.push(st.stationNumber);
+      }
+    }
+    return { activeCount, alarmNumbers };
+  }, [stations]);
+
+  const hasActiveConsole = stationActivitySummary.activeCount > 0;
+
+  useEffect(() => {
+    const defaultTitle = 'mrfifa — مدیریت گیم نت';
+    if (stationActivitySummary.alarmNumbers.length > 0) {
+      document.title = `🔴 زنگ! دستگاه ${stationActivitySummary.alarmNumbers.join('، ')} · mrfifa`;
+    } else if (stationActivitySummary.activeCount > 0) {
+      document.title = `(${stationActivitySummary.activeCount} فعال) ${defaultTitle}`;
+    } else {
+      document.title = defaultTitle;
+    }
+    return () => {
+      document.title = defaultTitle;
+    };
+  }, [stationActivitySummary]);
+
+  useEffect(() => {
+    if (!hasActiveConsole) return;
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasActiveConsole]);
+
+  useEffect(() => {
+    if (!keepAwake || !hasActiveConsole || !keepAwakeSupported) return;
+    type WakeLockSentinelLike = { release: () => Promise<void> };
+    const wakeLockApi = (
+      navigator as Navigator & {
+        wakeLock?: { request: (type: 'screen') => Promise<WakeLockSentinelLike> };
+      }
+    ).wakeLock;
+    if (!wakeLockApi) return;
+
+    let cancelled = false;
+    let sentinel: WakeLockSentinelLike | null = null;
+
+    const acquire = async () => {
+      if (cancelled || document.visibilityState !== 'visible') return;
+      try {
+        if (sentinel) return;
+        const next = await wakeLockApi.request('screen');
+        if (cancelled) {
+          void next.release().catch(() => {});
+          return;
+        }
+        sentinel = next;
+      } catch {
+        // Ignore browser rejection (e.g. battery saver or unsupported context)
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void acquire();
+      } else {
+        sentinel = null;
+      }
+    };
+
+    void acquire();
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      if (sentinel) {
+        const toRelease = sentinel;
+        sentinel = null;
+        void toRelease.release().catch(() => {});
+      }
+    };
+  }, [keepAwake, hasActiveConsole, keepAwakeSupported]);
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      setAuthReady(true);
+    });
+    return unsub;
+  }, []);
+
+  // Dual-persist all app domains continuously to LocalStorage + IndexedDB
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.SETTINGS, settings);
+  }, [settings, idbReady]);
+
+  useEffect(() => {
+    const faEntry =
+      UI_FONT_FA_OPTIONS.find((item) => item.id === settings.uiFontFa) ??
+      UI_FONT_FA_OPTIONS[0];
+    const enEntry =
+      UI_FONT_EN_OPTIONS.find((item) => item.id === settings.uiFontEn) ??
+      UI_FONT_EN_OPTIONS[0];
+    document.documentElement.style.setProperty('--app-font-fa', faEntry.fontFamily);
+    document.documentElement.style.setProperty('--app-font-en', enEntry.fontFamily);
+    loadActiveFonts(settings.brandFont, settings.uiFontFa, settings.uiFontEn);
+  }, [settings.brandFont, settings.uiFontFa, settings.uiFontEn]);
+
+  useEffect(() => {
+    const isDarkMode = settings.colorMode !== 'light';
+    document.documentElement.classList.toggle('dark', isDarkMode);
+
+    const surfaceEntry =
+      SURFACE_THEMES[settings.surfaceTheme] ?? SURFACE_THEMES.slate;
+    const rawBg = (settings.bgColor || '').trim();
+    const activeBgColor = /^#[0-9a-fA-F]{3,8}$/.test(rawBg)
+      ? rawBg
+      : isDarkMode
+        ? surfaceEntry.pageBg
+        : surfaceEntry.lightPageBg;
+
+    document.documentElement.style.backgroundColor = activeBgColor;
+    document.body.style.backgroundColor = activeBgColor;
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) {
+      themeMeta.setAttribute('content', activeBgColor);
+    }
+  }, [settings.colorMode, settings.bgColor, settings.surfaceTheme]);
+
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.STATIONS, stations);
+  }, [stations, idbReady]);
+
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.TRANSACTIONS, transactions);
+  }, [transactions, idbReady]);
+
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.DEBTORS, debtors);
+  }, [debtors, idbReady]);
+
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.ALERTS, alerts.slice(0, 120));
+  }, [alerts, idbReady]);
+
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.BUFFET_CART, buffetCart);
+  }, [buffetCart, idbReady]);
+
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.BUFFET_PRICES, buffetPriceOverrides);
+  }, [buffetPriceOverrides, idbReady]);
+
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.COFFEE_ORDERS, coffeeOrders.slice(0, 100));
+  }, [coffeeOrders, idbReady]);
+
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.WAITLIST, waitlist.slice(0, 100));
+  }, [waitlist, idbReady]);
+
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.CUSTOMERS, customers.slice(0, 300));
+  }, [customers, idbReady]);
+
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.EXPENSES, expenses.slice(0, 300));
+  }, [expenses, idbReady]);
+
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.SHIFT_CLOSINGS, shiftClosings.slice(0, 120));
+  }, [shiftClosings, idbReady]);
+
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.TOURNAMENTS, tournaments.slice(0, 40));
+  }, [tournaments, idbReady]);
+
+  useEffect(() => {
+    if (!idbReady) return;
+    persistDualJson(LOCAL_KEYS.CREDIT_LEDGER, creditLedger.slice(0, 500));
+  }, [creditLedger, idbReady]);
+
+  const uid = user?.uid ?? null;
+  const activeWorkspaceId = uid ? linkedShopId || uid : null;
+  const {
+    recordChannelSnapshot,
+    recordChannelError,
+    ...networkDiagnostics
+  } = useNetworkDiagnostics({ activeWorkspaceId, authReady });
+  const isOnline = networkDiagnostics.isOnline;
+
+  // One-time safe migration of local data when first connecting own cloud workspace
+  useEffect(() => {
+    if (!authReady || !uid || activeWorkspaceId !== uid) return;
+    if (migratedUidRef.current === uid) return;
+    migratedUidRef.current = uid;
+
+    (async () => {
+      try {
+        const settingsRef = doc(db, 'workspaces', uid, 'config', 'settings');
+        const snap = await getDoc(settingsRef);
+        if (!snap.exists()) {
+          await setDoc(settingsRef, buildFirestoreSettingsPayload(uid, settings));
+
+          const activeLocalStations = stations.filter(
+            (s) => s.status !== 'idle' || (s.buffetAmount ?? 0) > 0,
+          );
+          for (const st of activeLocalStations) {
+            await setDoc(doc(db, 'workspaces', uid, 'stations', String(st.stationNumber)), {
+              ownerId: uid,
+              stationNumber: st.stationNumber,
+              status: st.status,
+              mode: st.mode,
+              controllers: st.controllers,
+              startTimeMs: st.startTimeMs,
+              targetEndTimeMs: st.targetEndTimeMs,
+              durationMinutes: st.durationMinutes,
+              isPaused: st.isPaused,
+              pausedAtMs: st.pausedAtMs,
+              accumulatedPausedMs: st.accumulatedPausedMs,
+              alarmSound: st.alarmSound,
+              customerName: st.customerName.slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+              roundingMode: isValidRoundingMode(st.roundingMode) ? st.roundingMode : 'none',
+              buffetAmount: Math.max(0, Number(st.buffetAmount) || 0),
+              buffetSummary: String(st.buffetSummary || '').slice(
+                0,
+                SCHEMA_LIMITS.BUFFET_SUMMARY_MAX,
+              ),
+              extraRounds: Math.max(0, Math.min(999, Math.floor(Number(st.extraRounds) || 0))),
+              coPlayer: serializeCoPlayerPayload(st.coPlayer),
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          await syncWorkspaceCollectionsToCloud({
+            db,
+            workspaceId: uid,
+            transactions,
+            debtors,
+            coffeeOrders,
+            waitlist,
+            customers,
+            expenses,
+            shiftClosings,
+            tournaments,
+            creditLedger,
+            buffetPriceOverrides,
+          });
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `workspaces/${uid}/config/settings`);
+      }
+    })();
+    // Intentionally run once per signed-in uid
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, uid, activeWorkspaceId]);
+
+  useEffect(() => {
+    if (!authReady || !activeWorkspaceId) return;
+
+    const settingsPath = `workspaces/${activeWorkspaceId}/config/settings`;
+    const unsubSettings = onSnapshot(
+      doc(db, 'workspaces', activeWorkspaceId, 'config', 'settings'),
+      { includeMetadataChanges: true },
+      (snap) => {
+        recordChannelSnapshot('settings', snap.metadata, snap.exists() ? 1 : 0);
+        if (snap.exists()) {
+          const d = snap.data();
+          const migrated = migrateRatesAndFont(
+            d.rate2Controllers,
+            d.rate3Controllers,
+            d.rate4Controllers,
+            d.uiFontFa,
+          );
+          const nextSettings: ShopSettings = {
+            rate2Controllers: migrated.rate2Controllers,
+            rate3Controllers: migrated.rate3Controllers,
+            rate4Controllers: migrated.rate4Controllers,
+            overtimeRatePerHour: Number(
+              d.overtimeRatePerHour ?? DEFAULT_SHOP_SETTINGS.overtimeRatePerHour,
+            ),
+            extraRoundPrice: Number(
+              d.extraRoundPrice ?? DEFAULT_SHOP_SETTINGS.extraRoundPrice,
+            ),
+            coPlayerRatePerHour: Number(
+              d.coPlayerRatePerHour ?? DEFAULT_SHOP_SETTINGS.coPlayerRatePerHour,
+            ),
+            roundingStep: isValidRoundingStep(d.roundingStep)
+              ? (Number(d.roundingStep) as RoundingStep)
+              : DEFAULT_SHOP_SETTINGS.roundingStep,
+            dailyCostPerConsole: Number(d.dailyCostPerConsole ?? 0),
+            posMode: d.posMode ?? 'manual',
+            posEndpoint: String(d.posEndpoint ?? ''),
+            soundEnabled: Boolean(d.soundEnabled ?? true),
+            themeColor: String(d.themeColor || DEFAULT_SHOP_SETTINGS.themeColor),
+            surfaceTheme: (d.surfaceTheme || DEFAULT_SHOP_SETTINGS.surfaceTheme) as SurfaceThemeId,
+            backgroundId: normalizeBackgroundId(d.backgroundId),
+            bgColor: sanitizeColorHex(
+              d.bgColor,
+              DEFAULT_SHOP_SETTINGS.bgColor || '#080d14',
+            ),
+            brandColor:
+              typeof d.brandColor === 'string' && d.brandColor.length >= 4
+                ? d.brandColor
+                : DEFAULT_SHOP_SETTINGS.brandColor,
+            brandFont: isValidBrandFontId(d.brandFont)
+              ? d.brandFont
+              : DEFAULT_SHOP_SETTINGS.brandFont,
+            brandSize: isValidBrandSizeId(d.brandSize)
+              ? d.brandSize
+              : DEFAULT_SHOP_SETTINGS.brandSize,
+            uiFontFa: migrated.uiFontFa,
+            uiFontEn: isValidUiFontEn(d.uiFontEn)
+              ? d.uiFontEn
+              : DEFAULT_SHOP_SETTINGS.uiFontEn,
+            coOwnerEmail: String(d.coOwnerEmail || ''),
+            tamperAlertsEnabled: Boolean(
+              d.tamperAlertsEnabled ?? DEFAULT_SHOP_SETTINGS.tamperAlertsEnabled,
+            ),
+            colorMode: isValidColorMode(d.colorMode)
+              ? d.colorMode
+              : DEFAULT_SHOP_SETTINGS.colorMode,
+            statsPinHash:
+              typeof d.statsPinHash === 'string'
+                ? d.statsPinHash.slice(0, 128)
+                : '',
+            loyaltyHoursTarget: Math.max(
+              SCHEMA_LIMITS.LOYALTY_HOURS_MIN,
+              Math.min(
+                SCHEMA_LIMITS.LOYALTY_HOURS_MAX,
+                Math.round(
+                  Number(d.loyaltyHoursTarget) ||
+                    DEFAULT_SHOP_SETTINGS.loyaltyHoursTarget ||
+                    10,
+                ),
+              ),
+            ),
+          };
+          setSettings(nextSettings);
+
+          const hasLegacyAnimBg =
+            typeof d.backgroundId === 'string' && d.backgroundId.startsWith('anim-');
+          if ((migrated.ratesMigrated || hasLegacyAnimBg) && activeWorkspaceId === uid) {
+            void setDoc(
+              doc(db, 'workspaces', activeWorkspaceId, 'config', 'settings'),
+              buildFirestoreSettingsPayload(activeWorkspaceId, nextSettings),
+            ).catch(() => {});
+          }
+        }
+      },
+      (err) => {
+        recordChannelError('settings', err);
+        handleFirestoreError(err, OperationType.GET, settingsPath);
+      },
+    );
+
+    const stationsPath = `workspaces/${activeWorkspaceId}/stations`;
+    const stationsQuery = query(
+      collection(db, 'workspaces', activeWorkspaceId, 'stations'),
+      where('ownerId', '==', activeWorkspaceId),
+      limit(4),
+    );
+    const unsubStations = onSnapshot(
+      stationsQuery,
+      { includeMetadataChanges: true },
+      (snap) => {
+        recordChannelSnapshot('stations', snap.metadata, snap.docs.length);
+        const base = createInitialStations();
+        snap.docs.forEach((docSnap) => {
+          const d = docSnap.data();
+          const num = Number(d.stationNumber) as 1 | 2 | 3 | 4;
+          if (num >= 1 && num <= 4) {
+            base[num - 1] = {
+              ...base[num - 1],
+              stationNumber: num,
+              status: d.status || 'idle',
+              mode: d.mode || 'timed',
+              controllers: (Number(d.controllers) || 2) as ControllerCount,
+              startTimeMs: Number(d.startTimeMs) || 0,
+              targetEndTimeMs: Number(d.targetEndTimeMs) || 0,
+              durationMinutes: Number(d.durationMinutes) || 0,
+              isPaused: Boolean(d.isPaused ?? false),
+              pausedAtMs: Number(d.pausedAtMs) || 0,
+              accumulatedPausedMs: Number(d.accumulatedPausedMs) || 0,
+              alarmSound: (d.alarmSound || base[num - 1].alarmSound) as AlarmSoundType,
+              customerName: String(d.customerName || ''),
+              roundingMode: isValidRoundingMode(d.roundingMode)
+                ? d.roundingMode
+                : 'none',
+              buffetAmount: Math.max(0, Number(d.buffetAmount) || 0),
+              buffetSummary: String(d.buffetSummary || ''),
+              extraRounds: Math.max(0, Math.min(999, Math.floor(Number(d.extraRounds) || 0))),
+              coPlayer: sanitizeCoPlayer(d.coPlayer),
+            };
+          }
+        });
+        setStations(base);
+      },
+      (err) => {
+        recordChannelError('stations', err);
+        handleFirestoreError(err, OperationType.LIST, stationsPath);
+      },
+    );
+
+    const txPath = `workspaces/${activeWorkspaceId}/transactions`;
+    const txQuery = query(
+      collection(db, 'workspaces', activeWorkspaceId, 'transactions'),
+      where('ownerId', '==', activeWorkspaceId),
+      limit(200),
+    );
+    const unsubTx = onSnapshot(
+      txQuery,
+      { includeMetadataChanges: true },
+      (snap) => {
+        recordChannelSnapshot('transactions', snap.metadata, snap.docs.length);
+        const list: TransactionRecord[] = snap.docs.map((docSnap) => {
+          const d = docSnap.data();
+          const txType: TransactionRecord['type'] =
+            d.type === 'debt_payment' || d.type === 'buffet' || d.type === 'coffee'
+              ? d.type
+              : 'session';
+          return {
+            id: docSnap.id,
+            stationNumber: (Number(d.stationNumber) || 0) as 0 | 1 | 2 | 3 | 4,
+            type: txType,
+            controllers: (Number(d.controllers) || 2) as ControllerCount,
+            mode: d.mode || 'timed',
+            startTimeMs: Number(d.startTimeMs) || 0,
+            endTimeMs: Number(d.endTimeMs) || 0,
+            durationSeconds: Number(d.durationSeconds) || 0,
+            amount: Number(d.amount) || 0,
+            paymentMethod: normalizePaymentMethod(d.paymentMethod),
+            posRef: String(d.posRef || ''),
+            jalaliDate: String(d.jalaliDate || ''),
+            jalaliMonth: String(d.jalaliMonth || ''),
+            jalaliTime: String(d.jalaliTime || ''),
+            note: String(d.note || ''),
+          };
+        });
+        list.sort((a, b) => b.endTimeMs - a.endTimeMs);
+        setTransactions(list);
+      },
+      (err) => {
+        recordChannelError('transactions', err);
+        handleFirestoreError(err, OperationType.LIST, txPath);
+      },
+    );
+
+    const debtorsPath = `workspaces/${activeWorkspaceId}/debtors`;
+    const debtorsQuery = query(
+      collection(db, 'workspaces', activeWorkspaceId, 'debtors'),
+      where('ownerId', '==', activeWorkspaceId),
+      limit(200),
+    );
+    const unsubDebtors = onSnapshot(
+      debtorsQuery,
+      { includeMetadataChanges: true },
+      (snap) => {
+        recordChannelSnapshot('debtors', snap.metadata, snap.docs.length);
+        const list: DebtorRecord[] = snap.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: docSnap.id,
+            firstName: String(d.firstName || ''),
+            lastName: String(d.lastName || ''),
+            phone: String(d.phone || ''),
+            amount: Number(d.amount) || 0,
+            originalAmount: Number(d.originalAmount) || 0,
+            stationNumber: (Number(d.stationNumber) || 0) as 0 | 1 | 2 | 3 | 4,
+            jalaliDate: String(d.jalaliDate || ''),
+            jalaliTime: String(d.jalaliTime || ''),
+            status: d.status || 'unpaid',
+            note: String(d.note || ''),
+          };
+        });
+        list.sort((a, b) =>
+          `${b.jalaliDate} ${b.jalaliTime}`.localeCompare(
+            `${a.jalaliDate} ${a.jalaliTime}`,
+          ),
+        );
+        setDebtors(list);
+      },
+      (err) => {
+        recordChannelError('debtors', err);
+        handleFirestoreError(err, OperationType.LIST, debtorsPath);
+      },
+    );
+
+    initialAlertsLoadedRef.current = false;
+    seenAlertIdsRef.current = new Set();
+    listenerAttachedAtRef.current = Date.now();
+
+    const alertsPath = `workspaces/${activeWorkspaceId}/alerts`;
+    const alertsQuery = query(
+      collection(db, 'workspaces', activeWorkspaceId, 'alerts'),
+      where('ownerId', '==', activeWorkspaceId),
+      limit(150),
+    );
+    const unsubAlerts = onSnapshot(
+      alertsQuery,
+      { includeMetadataChanges: true },
+      (snap) => {
+        recordChannelSnapshot('alerts', snap.metadata, snap.docs.length);
+        const list: ActivityAlert[] = snap.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: docSnap.id,
+            deviceId: String(d.deviceId || ''),
+            deviceLabel: String(d.deviceLabel || 'دستگاه نامشخص'),
+            stationNumber: (Number(d.stationNumber) || 0) as 0 | 1 | 2 | 3 | 4,
+            category: (d.category || 'session') as AlertCategory,
+            actionTitle: String(d.actionTitle || ''),
+            details: String(d.details || ''),
+            jalaliDate: String(d.jalaliDate || ''),
+            jalaliTime: String(d.jalaliTime || ''),
+            createdAtMs: Number(d.createdAtMs) || 0,
+          };
+        });
+        list.sort((a, b) => b.createdAtMs - a.createdAtMs);
+        setAlerts(list);
+
+        if (!initialAlertsLoadedRef.current) {
+          initialAlertsLoadedRef.current = true;
+          list.forEach((item) => seenAlertIdsRef.current.add(item.id));
+          return;
+        }
+
+        const newlyArrived = list.filter(
+          (item) => !seenAlertIdsRef.current.has(item.id),
+        );
+        newlyArrived.forEach((item) => seenAlertIdsRef.current.add(item.id));
+
+        const remoteFresh = newlyArrived.filter(
+          (item) =>
+            item.deviceId !== localDeviceId &&
+            item.createdAtMs >= listenerAttachedAtRef.current - 15000,
+        );
+
+        if (remoteFresh.length > 0 && settingsRef.current.tamperAlertsEnabled) {
+          setLiveToastAlerts((prev) => [...remoteFresh, ...prev].slice(0, 4));
+          setUnreadAlertsCount((prev) => prev + remoteFresh.length);
+          const first = remoteFresh[0];
+          if (settingsRef.current.soundEnabled) {
+            playActionChime(first.category === 'credit' ? 'checkout' : 'alert');
+          }
+          if (
+            typeof window !== 'undefined' &&
+            'Notification' in window &&
+            Notification.permission === 'granted'
+          ) {
+            const titlePrefix =
+              first.category === 'credit'
+                ? 'اعلان واریز حساب اعتباری mrfifa'
+                : first.stationNumber > 0
+                  ? `هشدار تغییر دستگاه ${first.stationNumber}`
+                  : 'هشدار تغییر تنظیمات mrfifa';
+            try {
+              new Notification(`${titlePrefix} — ${first.actionTitle}`, {
+                body: `${first.details ? `${first.details} | ` : ''}${first.deviceLabel} (${first.jalaliTime})`,
+                icon: SHOP_ICON_PATH,
+              });
+            } catch {
+              // Ignore notification creation errors in restricted environments
+            }
+          }
+        }
+      },
+      (err) => {
+        recordChannelError('alerts', err);
+        handleFirestoreError(err, OperationType.LIST, alertsPath);
+      },
+    );
+
+    const coffeePath = `workspaces/${activeWorkspaceId}/coffeeOrders`;
+    const coffeeQuery = query(
+      collection(db, 'workspaces', activeWorkspaceId, 'coffeeOrders'),
+      where('ownerId', '==', activeWorkspaceId),
+      limit(100),
+    );
+    const unsubCoffee = onSnapshot(
+      coffeeQuery,
+      { includeMetadataChanges: true },
+      (snap) => {
+        recordChannelSnapshot('coffeeOrders', snap.metadata, snap.docs.length);
+        const list: CoffeeOrderRecord[] = snap.docs.map((docSnap) => {
+          const d = docSnap.data();
+          const status: CoffeeOrderStatus =
+            d.status === 'preparing' ||
+            d.status === 'ready' ||
+            d.status === 'delivered'
+              ? d.status
+              : 'queued';
+          const paymentStatus: CoffeeOrderPaymentStatus =
+            d.paymentStatus === 'paid_cash' ||
+            d.paymentStatus === 'paid_pos' ||
+            d.paymentStatus === 'paid_card_to_card' ||
+            d.paymentStatus === 'added_to_station'
+              ? d.paymentStatus
+              : 'unpaid';
+          return {
+            id: docSnap.id,
+            stationNumber: (Number(d.stationNumber) || 0) as 0 | 1 | 2 | 3 | 4,
+            customerName: String(d.customerName || ''),
+            itemsSummary: String(d.itemsSummary || ''),
+            totalAmount: Number(d.totalAmount) || 0,
+            status,
+            paymentStatus,
+            jalaliDate: String(d.jalaliDate || ''),
+            jalaliTime: String(d.jalaliTime || ''),
+            note: String(d.note || ''),
+            createdAtMs: Number(d.createdAtMs) || 0,
+          };
+        });
+        list.sort((a, b) => b.createdAtMs - a.createdAtMs);
+        setCoffeeOrders(list);
+      },
+      (err) => {
+        recordChannelError('coffeeOrders', err);
+        handleFirestoreError(err, OperationType.LIST, coffeePath);
+      },
+    );
+
+    const waitlistPath = `workspaces/${activeWorkspaceId}/waitlist`;
+    const unsubWaitlist = onSnapshot(
+      query(
+        collection(db, 'workspaces', activeWorkspaceId, 'waitlist'),
+        where('ownerId', '==', activeWorkspaceId),
+        limit(100),
+      ),
+      { includeMetadataChanges: true },
+      (snap) => {
+        recordChannelSnapshot('waitlist', snap.metadata, snap.docs.length);
+        const raw = snap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
+        setWaitlist(sanitizeWaitlist(raw));
+      },
+      (err) => {
+        recordChannelError('waitlist', err);
+        handleFirestoreError(err, OperationType.LIST, waitlistPath);
+      },
+    );
+
+    const customersPath = `workspaces/${activeWorkspaceId}/customers`;
+    const unsubCustomers = onSnapshot(
+      query(
+        collection(db, 'workspaces', activeWorkspaceId, 'customers'),
+        where('ownerId', '==', activeWorkspaceId),
+        limit(250),
+      ),
+      { includeMetadataChanges: true },
+      (snap) => {
+        recordChannelSnapshot('customers', snap.metadata, snap.docs.length);
+        const raw = snap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
+        setCustomers(sanitizeCustomers(raw));
+      },
+      (err) => {
+        recordChannelError('customers', err);
+        handleFirestoreError(err, OperationType.LIST, customersPath);
+      },
+    );
+
+    const expensesPath = `workspaces/${activeWorkspaceId}/expenses`;
+    const unsubExpenses = onSnapshot(
+      query(
+        collection(db, 'workspaces', activeWorkspaceId, 'expenses'),
+        where('ownerId', '==', activeWorkspaceId),
+        limit(250),
+      ),
+      { includeMetadataChanges: true },
+      (snap) => {
+        recordChannelSnapshot('expenses', snap.metadata, snap.docs.length);
+        const raw = snap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
+        setExpenses(sanitizeExpenses(raw));
+      },
+      (err) => {
+        recordChannelError('expenses', err);
+        handleFirestoreError(err, OperationType.LIST, expensesPath);
+      },
+    );
+
+    const shiftsPath = `workspaces/${activeWorkspaceId}/shiftClosings`;
+    const unsubShiftClosings = onSnapshot(
+      query(
+        collection(db, 'workspaces', activeWorkspaceId, 'shiftClosings'),
+        where('ownerId', '==', activeWorkspaceId),
+        limit(100),
+      ),
+      { includeMetadataChanges: true },
+      (snap) => {
+        recordChannelSnapshot('shiftClosings', snap.metadata, snap.docs.length);
+        const raw = snap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
+        setShiftClosings(sanitizeShiftClosings(raw));
+      },
+      (err) => {
+        recordChannelError('shiftClosings', err);
+        handleFirestoreError(err, OperationType.LIST, shiftsPath);
+      },
+    );
+
+    const tournamentsPath = `workspaces/${activeWorkspaceId}/tournaments`;
+    const unsubTournaments = onSnapshot(
+      query(
+        collection(db, 'workspaces', activeWorkspaceId, 'tournaments'),
+        where('ownerId', '==', activeWorkspaceId),
+        limit(30),
+      ),
+      { includeMetadataChanges: true },
+      (snap) => {
+        recordChannelSnapshot('tournaments', snap.metadata, snap.docs.length);
+        const raw = snap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
+        setTournaments(sanitizeTournaments(raw));
+      },
+      (err) => {
+        recordChannelError('tournaments', err);
+        handleFirestoreError(err, OperationType.LIST, tournamentsPath);
+      },
+    );
+
+    const creditLedgerPath = `workspaces/${activeWorkspaceId}/creditLedger`;
+    const unsubCreditLedger = onSnapshot(
+      query(
+        collection(db, 'workspaces', activeWorkspaceId, 'creditLedger'),
+        where('ownerId', '==', activeWorkspaceId),
+        limit(300),
+      ),
+      { includeMetadataChanges: true },
+      (snap) => {
+        recordChannelSnapshot('creditLedger', snap.metadata, snap.docs.length);
+        const raw = snap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() }));
+        setCreditLedger(sanitizeCreditLedger(raw));
+      },
+      (err) => {
+        recordChannelError('creditLedger', err);
+        handleFirestoreError(err, OperationType.LIST, creditLedgerPath);
+      },
+    );
+
+    const buffetPricesPath = `workspaces/${activeWorkspaceId}/buffetPrices`;
+    const unsubBuffetPrices = onSnapshot(
+      query(
+        collection(db, 'workspaces', activeWorkspaceId, 'buffetPrices'),
+        where('ownerId', '==', activeWorkspaceId),
+        limit(200),
+      ),
+      { includeMetadataChanges: true },
+      (snap) => {
+        recordChannelSnapshot('buffetPrices', snap.metadata, snap.docs.length);
+        const raw: Record<string, unknown> = {};
+        snap.docs.forEach((docSnap) => {
+          raw[docSnap.id] = docSnap.data()?.price;
+        });
+        setBuffetPriceOverrides(sanitizeBuffetPrices(raw));
+      },
+      (err) => {
+        recordChannelError('buffetPrices', err);
+        handleFirestoreError(err, OperationType.LIST, buffetPricesPath);
+      },
+    );
+
+    return () => {
+      unsubSettings();
+      unsubStations();
+      unsubTx();
+      unsubDebtors();
+      unsubAlerts();
+      unsubCoffee();
+      unsubWaitlist();
+      unsubCustomers();
+      unsubExpenses();
+      unsubShiftClosings();
+      unsubTournaments();
+      unsubCreditLedger();
+      unsubBuffetPrices();
+    };
+  }, [authReady, activeWorkspaceId, localDeviceId, recordChannelSnapshot, recordChannelError]);
+
+  const buildFirestoreStationPayload = useCallback(
+    (ownerId: string, nextStation: StationState) => ({
+      ownerId,
+      stationNumber: nextStation.stationNumber,
+      status: nextStation.status,
+      mode: nextStation.mode,
+      controllers: nextStation.controllers,
+      startTimeMs: nextStation.startTimeMs,
+      targetEndTimeMs: nextStation.targetEndTimeMs,
+      durationMinutes: nextStation.durationMinutes,
+      isPaused: nextStation.isPaused,
+      pausedAtMs: nextStation.pausedAtMs,
+      accumulatedPausedMs: nextStation.accumulatedPausedMs,
+      alarmSound: nextStation.alarmSound,
+      customerName: nextStation.customerName.slice(
+        0,
+        SCHEMA_LIMITS.CUSTOMER_NAME_MAX,
+      ),
+      roundingMode: isValidRoundingMode(nextStation.roundingMode)
+        ? nextStation.roundingMode
+        : 'none',
+      buffetAmount: Math.max(
+        0,
+        Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Number(nextStation.buffetAmount) || 0),
+      ),
+      buffetSummary: String(nextStation.buffetSummary || '').slice(
+        0,
+        SCHEMA_LIMITS.BUFFET_SUMMARY_MAX,
+      ),
+      extraRounds: Math.max(
+        0,
+        Math.min(999, Math.floor(Number(nextStation.extraRounds) || 0)),
+      ),
+      coPlayer: serializeCoPlayerPayload(nextStation.coPlayer),
+      updatedAt: serverTimestamp(),
+    }),
+    [],
+  );
+
+  const persistStation = useCallback(
+    async (nextStation: StationState) => {
+      setStations((prev) =>
+        prev.map((s) =>
+          s.stationNumber === nextStation.stationNumber ? nextStation : s,
+        ),
+      );
+
+      if (!activeWorkspaceId) return;
+      const stationId = String(nextStation.stationNumber);
+      const path = `workspaces/${activeWorkspaceId}/stations/${stationId}`;
+      try {
+        await setDoc(
+          doc(db, 'workspaces', activeWorkspaceId, 'stations', stationId),
+          buildFirestoreStationPayload(activeWorkspaceId, nextStation),
+        );
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, path);
+      }
+    },
+    [activeWorkspaceId, buildFirestoreStationPayload],
+  );
+
+  // End-of-time alarm, 5-minute red warning beep, and automatic checkout popup monitor
+  useEffect(() => {
+    stations.forEach((st) => {
+      let nextSt: StationState = st;
+      let changed = false;
+
+      // 1) Player 1 warning (< 5 min) & expiration
+      if (
+        st.status === 'running' &&
+        st.mode === 'timed' &&
+        !st.isPaused &&
+        st.targetEndTimeMs > 0
+      ) {
+        const remMs = st.targetEndTimeMs - nowMs;
+        if (remMs > 0 && remMs <= 300_000) {
+          const warnKey = `p1:${st.stationNumber}:${st.targetEndTimeMs}`;
+          if (!fiveMinBeepRef.current[warnKey]) {
+            fiveMinBeepRef.current[warnKey] = true;
+            if (settings.soundEnabled) playWarningBeep();
+          }
+        } else if (remMs <= 0) {
+          if (settings.soundEnabled) {
+            playEndAlarm(st.alarmSound);
+          }
+          lastAlarmPingRef.current[st.stationNumber] = nowMs;
+          nextSt = { ...nextSt, status: 'alarm' };
+          changed = true;
+
+          const autoKey = `${st.stationNumber}:${st.targetEndTimeMs}`;
+          if (!autoOpenedAlarmRef.current[autoKey] && !checkoutReq) {
+            autoOpenedAlarmRef.current[autoKey] = true;
+            const p1Metrics = computeLiveSessionMetrics(st, nowMs, settings);
+            const coMetrics = computeCoPlayerMetrics(st, nowMs, settings);
+            setCheckoutReq({
+              station: nextSt,
+              method: 'cash',
+              liveAmount: p1Metrics.liveAmount,
+              elapsedSeconds: p1Metrics.elapsedSeconds,
+              coAmount: coMetrics.liveAmount,
+              coElapsedSeconds: coMetrics.elapsedSeconds,
+            });
+          }
+        }
+      } else if (st.status === 'alarm' && settings.soundEnabled) {
+        const lastPing = lastAlarmPingRef.current[st.stationNumber] || 0;
+        if (nowMs - lastPing >= 4500) {
+          lastAlarmPingRef.current[st.stationNumber] = nowMs;
+          playEndAlarm(st.alarmSound);
+        }
+      }
+
+      // 2) Co-Player / Second Player warning (< 5 min) & expiration
+      const cp = st.coPlayer || createDefaultCoPlayer();
+      if (
+        cp.status === 'running' &&
+        cp.mode === 'timed' &&
+        !cp.isPaused &&
+        cp.targetEndTimeMs > 0
+      ) {
+        const coRemMs = cp.targetEndTimeMs - nowMs;
+        if (coRemMs > 0 && coRemMs <= 300_000) {
+          const coWarnKey = `p2:${st.stationNumber}:${cp.targetEndTimeMs}`;
+          if (!fiveMinBeepRef.current[coWarnKey]) {
+            fiveMinBeepRef.current[coWarnKey] = true;
+            if (settings.soundEnabled) playWarningBeep();
+          }
+        } else if (coRemMs <= 0) {
+          if (settings.soundEnabled) {
+            playEndAlarm(st.alarmSound);
+          }
+          lastAlarmPingRef.current[100 + st.stationNumber] = nowMs;
+          nextSt = {
+            ...nextSt,
+            coPlayer: { ...cp, status: 'alarm' },
+          };
+          changed = true;
+        }
+      } else if (cp.status === 'alarm' && settings.soundEnabled) {
+        const lastCoPing = lastAlarmPingRef.current[100 + st.stationNumber] || 0;
+        if (nowMs - lastCoPing >= 4500) {
+          lastAlarmPingRef.current[100 + st.stationNumber] = nowMs;
+          playEndAlarm(st.alarmSound);
+        }
+      }
+
+      if (changed) {
+        void persistStation(nextSt);
+      }
+    });
+  }, [nowMs, stations, settings, checkoutReq, persistStation]);
+
+  const handleSignIn = async () => {
+    setAuthError(null);
+    setAuthBusy(true);
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      if (
+        code !== 'auth/popup-closed-by-user' &&
+        code !== 'auth/cancelled-popup-request'
+      ) {
+        if (code === 'auth/popup-blocked') {
+          setAuthError('پنجره ورود گوگل توسط مرورگر مسدود شد. لطفاً اجازه باز شدن پنجره (Popup) را بدهید.');
+        } else if (code === 'auth/network-request-failed') {
+          setAuthError('ورود به حساب گوگل به دلیل قطعی اینترنت انجام نشد. اتصال خود را بررسی کنید.');
+        } else {
+          setAuthError('ورود به حساب گوگل با خطا مواجه شد. لطفاً دوباره تلاش کنید.');
+        }
+      }
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const executeSignOut = async () => {
+    setAuthBusy(true);
+    try {
+      await signOut(auth);
+      setManagerUnlocked(false);
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const requestSignOut = () => {
+    setManagerAuthPrompt({
+      action: 'signout',
+      title: 'احراز هویت برای خروج از حساب',
+    });
+  };
+
+  const requestOpenSettings = (tab: SettingsTabId = 'general') => {
+    if (managerUnlocked) {
+      setSettingsInitialTab(tab);
+      setActiveView('settings');
+      if (tab === 'alerts') setUnreadAlertsCount(0);
+      return;
+    }
+    setManagerAuthPrompt({
+      action: 'settings',
+      targetTab: tab,
+      title: 'قفل امنیتی تنظیمات و تعرفه‌ها',
+    });
+  };
+
+  const recordActivityAlert = useCallback(
+    async (params: {
+      stationNumber: 0 | 1 | 2 | 3 | 4;
+      category: AlertCategory;
+      actionTitle: string;
+      details: string;
+    }) => {
+      const now = new Date();
+      const nowEpoch = now.getTime();
+      const stamp = getJalaliStamp(now);
+      const alertId = `alt_${nowEpoch}_${Math.random().toString(36).slice(2, 7)}`;
+      const entry: ActivityAlert = {
+        id: alertId,
+        deviceId: localDeviceId.slice(0, SCHEMA_LIMITS.DEVICE_ID_MAX),
+        deviceLabel: (localDeviceLabel || 'دستگاه').slice(
+          0,
+          SCHEMA_LIMITS.DEVICE_LABEL_MAX,
+        ),
+        stationNumber: params.stationNumber,
+        category: params.category,
+        actionTitle: params.actionTitle.slice(0, SCHEMA_LIMITS.ALERT_TITLE_MAX),
+        details: params.details.slice(0, SCHEMA_LIMITS.ALERT_DETAILS_MAX),
+        jalaliDate: stamp.jalaliDate,
+        jalaliTime: stamp.jalaliTime,
+        createdAtMs: nowEpoch,
+      };
+      seenAlertIdsRef.current.add(alertId);
+
+      if (!activeWorkspaceId) {
+        setAlerts((prev) => [entry, ...prev].slice(0, 120));
+        return entry;
+      }
+
+      const path = `workspaces/${activeWorkspaceId}/alerts/${alertId}`;
+      try {
+        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'alerts', alertId), {
+          ownerId: activeWorkspaceId,
+          deviceId: entry.deviceId,
+          deviceLabel: entry.deviceLabel,
+          stationNumber: entry.stationNumber,
+          category: entry.category,
+          actionTitle: entry.actionTitle,
+          details: entry.details,
+          jalaliDate: entry.jalaliDate,
+          jalaliTime: entry.jalaliTime,
+          createdAtMs: entry.createdAtMs,
+          createdAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, path);
+      }
+      return entry;
+    },
+    [activeWorkspaceId, localDeviceId, localDeviceLabel],
+  );
+
+  const resetStationToIdle = useCallback(
+    async (stationNumber: 1 | 2 | 3 | 4) => {
+      const st = stations.find((s) => s.stationNumber === stationNumber);
+      if (!st) return;
+      await persistStation({
+        stationNumber,
+        status: 'idle',
+        mode: 'timed',
+        controllers: st.controllers,
+        startTimeMs: 0,
+        targetEndTimeMs: 0,
+        durationMinutes: 60,
+        isPaused: false,
+        pausedAtMs: 0,
+        accumulatedPausedMs: 0,
+        alarmSound: st.alarmSound,
+        customerName: '',
+        roundingMode: 'none',
+        buffetAmount: 0,
+        buffetSummary: '',
+        extraRounds: 0,
+        coPlayer: createDefaultCoPlayer(),
+      });
+    },
+    [stations, persistStation],
+  );
+
+  const handleCloseTransferModal = useCallback(() => {
+    setTransferSourceStationNumber(null);
+  }, []);
+
+  const handleTransferStation = useCallback(
+    async (fromNumber: 1 | 2 | 3 | 4, toNumber: 1 | 2 | 3 | 4) => {
+      if (fromNumber === toNumber || transferLockRef.current) return;
+      const currentStations = stationsRef.current;
+      const source = currentStations.find((s) => s.stationNumber === fromNumber);
+      const target = currentStations.find((s) => s.stationNumber === toNumber);
+      if (
+        !source ||
+        !target ||
+        source.status === 'idle' ||
+        target.status !== 'idle'
+      ) {
+        return;
+      }
+
+      transferLockRef.current = true;
+      try {
+        const sourceBuffet = Math.max(0, Number(source.buffetAmount) || 0);
+        const targetBuffet = Math.max(0, Number(target.buffetAmount) || 0);
+        const mergedBuffetAmount = Math.min(
+          SCHEMA_LIMITS.MAX_AMOUNT,
+          sourceBuffet + targetBuffet,
+        );
+        const mergedBuffetSummary = [
+          source.buffetSummary?.trim(),
+          targetBuffet > 0 ? target.buffetSummary?.trim() : '',
+        ]
+          .filter(Boolean)
+          .join(' + ')
+          .slice(0, SCHEMA_LIMITS.BUFFET_SUMMARY_MAX);
+
+        const nextTarget: StationState = {
+          ...source,
+          stationNumber: toNumber,
+          alarmSound: target.alarmSound,
+          buffetAmount: mergedBuffetAmount,
+          buffetSummary: mergedBuffetSummary,
+          coPlayer: sanitizeCoPlayer(source.coPlayer),
+        };
+
+        const nextSource: StationState = {
+          stationNumber: fromNumber,
+          status: 'idle',
+          mode: 'timed',
+          controllers: source.controllers,
+          startTimeMs: 0,
+          targetEndTimeMs: 0,
+          durationMinutes: 60,
+          isPaused: false,
+          pausedAtMs: 0,
+          accumulatedPausedMs: 0,
+          alarmSound: source.alarmSound,
+          customerName: '',
+          roundingMode: 'none',
+          buffetAmount: 0,
+          buffetSummary: '',
+          extraRounds: 0,
+          coPlayer: createDefaultCoPlayer(),
+        };
+
+        // Migrate warning & alarm dedupe markers so timers continue without false re-alerts
+        const nextFiveMin = { ...fiveMinBeepRef.current };
+        for (const key of Object.keys(nextFiveMin)) {
+          if (key.startsWith(`p1:${fromNumber}:`)) {
+            nextFiveMin[`p1:${toNumber}:${key.slice(`p1:${fromNumber}:`.length)}`] =
+              nextFiveMin[key];
+            delete nextFiveMin[key];
+          } else if (key.startsWith(`p2:${fromNumber}:`)) {
+            nextFiveMin[`p2:${toNumber}:${key.slice(`p2:${fromNumber}:`.length)}`] =
+              nextFiveMin[key];
+            delete nextFiveMin[key];
+          }
+        }
+        fiveMinBeepRef.current = nextFiveMin;
+
+        const nextAutoOpened = { ...autoOpenedAlarmRef.current };
+        for (const key of Object.keys(nextAutoOpened)) {
+          if (key.startsWith(`${fromNumber}:`)) {
+            nextAutoOpened[`${toNumber}:${key.slice(`${fromNumber}:`.length)}`] =
+              nextAutoOpened[key];
+            delete nextAutoOpened[key];
+          }
+        }
+        autoOpenedAlarmRef.current = nextAutoOpened;
+
+        if (lastAlarmPingRef.current[fromNumber] !== undefined) {
+          lastAlarmPingRef.current[toNumber] = lastAlarmPingRef.current[fromNumber];
+          delete lastAlarmPingRef.current[fromNumber];
+        } else {
+          delete lastAlarmPingRef.current[toNumber];
+        }
+        if (lastAlarmPingRef.current[100 + fromNumber] !== undefined) {
+          lastAlarmPingRef.current[100 + toNumber] =
+            lastAlarmPingRef.current[100 + fromNumber];
+          delete lastAlarmPingRef.current[100 + fromNumber];
+        } else {
+          delete lastAlarmPingRef.current[100 + toNumber];
+        }
+
+        const nextStations = currentStations.map((st) => {
+          if (st.stationNumber === toNumber) return nextTarget;
+          if (st.stationNumber === fromNumber) return nextSource;
+          return st;
+        });
+
+        stationsRef.current = nextStations;
+        setStations(nextStations);
+        persistDualJson(LOCAL_KEYS.STATIONS, nextStations);
+
+        setCheckoutReq((prev) =>
+          prev && prev.station.stationNumber === fromNumber
+            ? { ...prev, station: nextTarget }
+            : prev,
+        );
+        setBuffetModalStationNumber((prev) =>
+          prev === fromNumber ? toNumber : prev,
+        );
+        setTransferSourceStationNumber(null);
+
+        if (settingsRef.current.soundEnabled) {
+          playActionChime('start');
+        }
+
+        if (activeWorkspaceId) {
+          const path = `workspaces/${activeWorkspaceId}/stations`;
+          try {
+            const batch = writeBatch(db);
+            batch.set(
+              doc(db, 'workspaces', activeWorkspaceId, 'stations', String(toNumber)),
+              buildFirestoreStationPayload(activeWorkspaceId, nextTarget),
+            );
+            batch.set(
+              doc(
+                db,
+                'workspaces',
+                activeWorkspaceId,
+                'stations',
+                String(fromNumber),
+              ),
+              buildFirestoreStationPayload(activeWorkspaceId, nextSource),
+            );
+            await batch.commit();
+          } catch (err) {
+            handleFirestoreError(err, OperationType.WRITE, path);
+          }
+        }
+
+        const customerTag = source.customerName.trim()
+          ? ` (${source.customerName.trim()})`
+          : '';
+        void recordActivityAlert({
+          stationNumber: toNumber,
+          category: 'session',
+          actionTitle: `جابجایی مشتری از دستگاه ${fromNumber} به ${toNumber}`,
+          details: `سفارش دستگاه ${fromNumber}${customerTag} با تمام زمان و حساب به دستگاه ${toNumber} منتقل شد`,
+        });
+      } finally {
+        transferLockRef.current = false;
+      }
+    },
+    [activeWorkspaceId, buildFirestoreStationPayload, recordActivityAlert],
+  );
+
+  const handleStartStation = async (
+    stationNumber: 1 | 2 | 3 | 4,
+    mode: SessionMode,
+    controllers: ControllerCount,
+    durationMinutes: number,
+    customerName: string,
+  ) => {
+    const existing = stations.find((s) => s.stationNumber === stationNumber);
+    // Double-start guard: prevent restarting an already active console
+    if (existing && existing.status !== 'idle') return;
+    const startMs = Date.now();
+    const targetEndTimeMs =
+      mode === 'open' ? 0 : startMs + durationMinutes * 60 * 1000;
+    if (settings.soundEnabled) playActionChime('start');
+
+    await persistStation({
+      stationNumber,
+      status: 'running',
+      mode,
+      controllers,
+      startTimeMs: startMs,
+      targetEndTimeMs,
+      durationMinutes: mode === 'open' ? 0 : durationMinutes,
+      isPaused: false,
+      pausedAtMs: 0,
+      accumulatedPausedMs: 0,
+      alarmSound: existing?.alarmSound || 'whistle',
+      customerName,
+      roundingMode: 'none',
+      buffetAmount: existing?.buffetAmount ?? 0,
+      buffetSummary: existing?.buffetSummary ?? '',
+      extraRounds: 0,
+      coPlayer: existing?.coPlayer || createDefaultCoPlayer(),
+    });
+
+    void recordActivityAlert({
+      stationNumber,
+      category: 'session',
+      actionTitle:
+        mode === 'open'
+          ? 'شروع وقت آزاد'
+          : `شروع زمان مشخص (${durationMinutes} دقیقه)`,
+      details: `دستگاه ${stationNumber} با ${controllers} دسته${
+        customerName.trim() ? ` برای «${customerName.trim()}»` : ''
+      } روشن شد`,
+    });
+  };
+
+  const handleUpdateControllers = async (
+    stationNumber: 1 | 2 | 3 | 4,
+    controllers: ControllerCount,
+  ) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st || st.controllers === controllers) return;
+    await persistStation({ ...st, controllers });
+    void recordActivityAlert({
+      stationNumber,
+      category: 'controllers',
+      actionTitle: `تغییر تعداد دسته به ${controllers} دسته`,
+      details: `تعداد دسته دستگاه ${stationNumber} از ${st.controllers} به ${controllers} دسته تغییر یافت`,
+    });
+  };
+
+  const handleChangeAlarmSound = async (
+    stationNumber: 1 | 2 | 3 | 4,
+    alarmSound: AlarmSoundType,
+  ) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st || st.alarmSound === alarmSound) return;
+    await persistStation({ ...st, alarmSound });
+    void recordActivityAlert({
+      stationNumber,
+      category: 'settings',
+      actionTitle: 'تغییر صدای زنگ دستگاه',
+      details: `صدای زنگ پایان دستگاه ${stationNumber} تغییر داده شد`,
+    });
+  };
+
+  const handleChangeRoundingMode = async (
+    stationNumber: 1 | 2 | 3 | 4,
+    roundingMode: RoundingMode,
+  ) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st || st.roundingMode === roundingMode) return;
+    await persistStation({ ...st, roundingMode });
+    const modeLabel =
+      roundingMode === 'up'
+        ? 'گرد رو به بالا'
+        : roundingMode === 'down'
+        ? 'گرد رو به پایین'
+        : 'مبلغ دقیق';
+    void recordActivityAlert({
+      stationNumber,
+      category: 'rounding',
+      actionTitle: `تغییر گرد کردن مبلغ (${modeLabel})`,
+      details: `محاسبه مبلغ دستگاه ${stationNumber} روی حالت «${modeLabel}» قرار گرفت`,
+    });
+  };
+
+  const handleTogglePause = async (stationNumber: 1 | 2 | 3 | 4) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st || st.status === 'idle') return;
+    const now = Date.now();
+
+    if (!st.isPaused) {
+      await persistStation({
+        ...st,
+        isPaused: true,
+        pausedAtMs: now,
+      });
+      void recordActivityAlert({
+        stationNumber,
+        category: 'time',
+        actionTitle: 'توقف موقت زمان (استپ)',
+        details: `تایمر دستگاه ${stationNumber} متوقف شد`,
+      });
+    } else {
+      const pauseDelta = st.pausedAtMs > 0 ? Math.max(0, now - st.pausedAtMs) : 0;
+      await persistStation({
+        ...st,
+        isPaused: false,
+        pausedAtMs: 0,
+        accumulatedPausedMs: (st.accumulatedPausedMs || 0) + pauseDelta,
+        targetEndTimeMs:
+          st.mode === 'timed' && st.targetEndTimeMs > 0
+            ? st.targetEndTimeMs + pauseDelta
+            : st.targetEndTimeMs,
+      });
+      void recordActivityAlert({
+        stationNumber,
+        category: 'time',
+        actionTitle: 'ادامه زمان (رفع استپ)',
+        details: `تایمر دستگاه ${stationNumber} دوباره به کار افتاد`,
+      });
+    }
+  };
+
+  const handleExtendTime = async (
+    stationNumber: 1 | 2 | 3 | 4,
+    addMinutes: number,
+  ) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st || st.status === 'idle' || st.mode !== 'timed') return;
+    const referenceNow =
+      st.isPaused && st.pausedAtMs > 0 ? st.pausedAtMs : Date.now();
+    const baseEnd = Math.max(referenceNow, st.targetEndTimeMs);
+    await persistStation({
+      ...st,
+      status: 'running',
+      targetEndTimeMs: baseEnd + addMinutes * 60 * 1000,
+      durationMinutes: Math.min(
+        SCHEMA_LIMITS.MAX_DURATION_MIN,
+        st.durationMinutes + addMinutes,
+      ),
+    });
+    void recordActivityAlert({
+      stationNumber,
+      category: 'time',
+      actionTitle: `تمدید زمان (+${addMinutes} دقیقه)`,
+      details: `به زمان دستگاه ${stationNumber} مقدار ${addMinutes} دقیقه اضافه شد`,
+    });
+  };
+
+  const handleChangeExtraRounds = async (
+    stationNumber: 1 | 2 | 3 | 4,
+    delta: number,
+  ) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st || st.status === 'idle') return;
+    const prevRounds = Math.max(0, Math.floor(Number(st.extraRounds) || 0));
+    const nextRounds = Math.max(0, Math.min(999, prevRounds + delta));
+    if (nextRounds === prevRounds) return;
+    await persistStation({ ...st, extraRounds: nextRounds });
+    if (settings.soundEnabled && delta > 0) playActionChime('start');
+    void recordActivityAlert({
+      stationNumber,
+      category: 'time',
+      actionTitle: delta > 0 ? 'افزودن دست وقت اضافه' : 'کم کردن دست وقت اضافه',
+      details: `تعداد دست وقت اضافه دستگاه ${stationNumber} روی ${nextRounds} دست تنظیم شد`,
+    });
+  };
+
+  const handleSilenceAlarm = async (stationNumber: 1 | 2 | 3 | 4) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st) return;
+    await persistStation({ ...st, status: 'running' });
+    void recordActivityAlert({
+      stationNumber,
+      category: 'session',
+      actionTitle: 'قطع صدای زنگ پایان',
+      details: `هشدار صوتی دستگاه ${stationNumber} خاموش شد`,
+    });
+  };
+
+  const handleCancelSession = async (stationNumber: 1 | 2 | 3 | 4) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st) return;
+    await resetStationToIdle(stationNumber);
+    void recordActivityAlert({
+      stationNumber,
+      category: 'session',
+      actionTitle: 'لغو جلسه بدون تسویه',
+      details: `جلسه فعال دستگاه ${stationNumber} لغو و به حالت آماده بازگشت`,
+    });
+  };
+
+  // --- Independent Co-Player / Second Player («وقت نفر دوم / هم‌بازی») Handlers ---
+  const handleStartCoPlayer = async (
+    stationNumber: 1 | 2 | 3 | 4,
+    mode: SessionMode,
+    durationMinutes: number,
+    customerName: string,
+  ) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st || st.status === 'idle') return;
+    const prevCp = st.coPlayer || createDefaultCoPlayer();
+    if (prevCp.status !== 'idle') return;
+
+    const startMs = Date.now();
+    const targetEndTimeMs =
+      mode === 'open' ? 0 : startMs + durationMinutes * 60 * 1000;
+    if (settings.soundEnabled) playActionChime('start');
+
+    await persistStation({
+      ...st,
+      coPlayer: {
+        status: 'running',
+        mode,
+        startTimeMs: startMs,
+        targetEndTimeMs,
+        durationMinutes: mode === 'open' ? 0 : durationMinutes,
+        isPaused: false,
+        pausedAtMs: 0,
+        accumulatedPausedMs: 0,
+        customerName: customerName.trim().slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+      },
+    });
+
+    void recordActivityAlert({
+      stationNumber,
+      category: 'session',
+      actionTitle: 'شروع وقت نفر دوم / هم‌بازی',
+      details: `تایمر هم‌بازی دستگاه ${stationNumber} (${
+        mode === 'open' ? 'وقت آزاد' : `${durationMinutes} دقیقه`
+      }) روشن شد`,
+    });
+  };
+
+  const handleToggleCoPlayerPause = async (stationNumber: 1 | 2 | 3 | 4) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st || st.coPlayer.status === 'idle') return;
+    const cp = st.coPlayer;
+    const now = Date.now();
+
+    if (!cp.isPaused) {
+      await persistStation({
+        ...st,
+        coPlayer: {
+          ...cp,
+          isPaused: true,
+          pausedAtMs: now,
+        },
+      });
+    } else {
+      const pauseDelta = cp.pausedAtMs > 0 ? Math.max(0, now - cp.pausedAtMs) : 0;
+      await persistStation({
+        ...st,
+        coPlayer: {
+          ...cp,
+          isPaused: false,
+          pausedAtMs: 0,
+          accumulatedPausedMs: (cp.accumulatedPausedMs || 0) + pauseDelta,
+          targetEndTimeMs:
+            cp.mode === 'timed' && cp.targetEndTimeMs > 0
+              ? cp.targetEndTimeMs + pauseDelta
+              : cp.targetEndTimeMs,
+        },
+      });
+    }
+  };
+
+  const handleExtendCoPlayerTime = async (
+    stationNumber: 1 | 2 | 3 | 4,
+    addMinutes: number,
+  ) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st || st.coPlayer.status === 'idle' || st.coPlayer.mode !== 'timed') return;
+    const cp = st.coPlayer;
+    const referenceNow = cp.isPaused && cp.pausedAtMs > 0 ? cp.pausedAtMs : Date.now();
+    const baseEnd = Math.max(referenceNow, cp.targetEndTimeMs);
+    await persistStation({
+      ...st,
+      coPlayer: {
+        ...cp,
+        status: 'running',
+        targetEndTimeMs: baseEnd + addMinutes * 60 * 1000,
+        durationMinutes: Math.min(
+          SCHEMA_LIMITS.MAX_DURATION_MIN,
+          cp.durationMinutes + addMinutes,
+        ),
+      },
+    });
+    void recordActivityAlert({
+      stationNumber,
+      category: 'time',
+      actionTitle: `تمدید وقت هم‌بازی (+${addMinutes} دقیقه)`,
+      details: `به زمان هم‌بازی دستگاه ${stationNumber} مقدار ${addMinutes} دقیقه اضافه شد`,
+    });
+  };
+
+  const handleSilenceCoPlayerAlarm = async (stationNumber: 1 | 2 | 3 | 4) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st || st.coPlayer.status !== 'alarm') return;
+    await persistStation({
+      ...st,
+      coPlayer: { ...st.coPlayer, status: 'running' },
+    });
+  };
+
+  const handleResetCoPlayer = async (stationNumber: 1 | 2 | 3 | 4) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st) return;
+    await persistStation({
+      ...st,
+      coPlayer: createDefaultCoPlayer(),
+    });
+  };
+
+  const createTransaction = async (
+    tx: Omit<TransactionRecord, 'id'>,
+  ): Promise<void> => {
+    const txId = `tx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    if (!activeWorkspaceId) {
+      setTransactions((prev) => [{ id: txId, ...tx }, ...prev]);
+      return;
+    }
+    const path = `workspaces/${activeWorkspaceId}/transactions/${txId}`;
+    try {
+      await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'transactions', txId), {
+        ownerId: activeWorkspaceId,
+        stationNumber: tx.stationNumber,
+        type: tx.type,
+        controllers: tx.controllers,
+        mode: tx.mode,
+        startTimeMs: tx.startTimeMs,
+        endTimeMs: tx.endTimeMs,
+        durationSeconds: tx.durationSeconds,
+        amount: tx.amount,
+        paymentMethod: tx.paymentMethod,
+        posRef: tx.posRef.slice(0, SCHEMA_LIMITS.POS_REF_MAX),
+        jalaliDate: tx.jalaliDate,
+        jalaliMonth: tx.jalaliMonth,
+        jalaliTime: tx.jalaliTime,
+        note: tx.note.slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+        createdAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, path);
+    }
+  };
+
+  const accrueCustomerLoyalty = async (params: {
+    customerId?: string | null;
+    customerName: string;
+    customerPhone?: string;
+    saveNewCustomer?: boolean;
+    elapsedSeconds: number;
+    spentAmount: number;
+    redeemedFreeHour?: boolean;
+  }): Promise<string | null> => {
+    const cleanName = (params.customerName || '')
+      .trim()
+      .slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX);
+    const stamp = getJalaliStamp(new Date());
+    const playedMinutes = Math.max(0, Math.round((params.elapsedSeconds || 0) / 60));
+    const spent = Math.max(0, Math.round(params.spentAmount || 0));
+    const targetHours = Math.max(
+      SCHEMA_LIMITS.LOYALTY_HOURS_MIN,
+      Math.min(
+        SCHEMA_LIMITS.LOYALTY_HOURS_MAX,
+        Math.round(Number(settingsRef.current.loyaltyHoursTarget) || 10),
+      ),
+    );
+    const targetMinutes = targetHours * 60;
+
+    const existing = params.customerId
+      ? customersRef.current.find((c) => c.id === params.customerId)
+      : undefined;
+
+    if (existing) {
+      const deduct = params.redeemedFreeHour ? targetMinutes : 0;
+      const nextVisits = Math.min(100000, existing.visitsCount + 1);
+      const nextTotalPlayed = Math.min(10000000, existing.totalPlayedMinutes + playedMinutes);
+      const nextLoyalty = Math.max(
+        0,
+        Math.min(10000000, existing.loyaltyMinutes - deduct + playedMinutes),
+      );
+      const nextTotalSpent = Math.min(10000000000, existing.totalSpent + spent);
+      const nextFreeRedeemed = Math.min(
+        100000,
+        existing.freeHoursRedeemed + (params.redeemedFreeHour ? 1 : 0),
+      );
+
+      setCustomers((prev) =>
+        prev.map((c) =>
+          c.id === existing.id
+            ? {
+                ...c,
+                visitsCount: nextVisits,
+                totalPlayedMinutes: nextTotalPlayed,
+                loyaltyMinutes: nextLoyalty,
+                totalSpent: nextTotalSpent,
+                freeHoursRedeemed: nextFreeRedeemed,
+                lastVisitJalali: stamp.jalaliDate,
+              }
+            : c,
+        ),
+      );
+
+      if (activeWorkspaceId) {
+        const path = `workspaces/${activeWorkspaceId}/customers/${existing.id}`;
+        try {
+          await updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', existing.id), {
+            visitsCount: nextVisits,
+            totalPlayedMinutes: nextTotalPlayed,
+            loyaltyMinutes: nextLoyalty,
+            totalSpent: nextTotalSpent,
+            freeHoursRedeemed: nextFreeRedeemed,
+            lastVisitJalali: stamp.jalaliDate,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.UPDATE, path);
+        }
+      }
+      return existing.id;
+    }
+
+    if (params.saveNewCustomer && cleanName) {
+      const duplicate = customersRef.current.find(
+        (c) => c.name.trim().toLowerCase() === cleanName.toLowerCase(),
+      );
+      if (duplicate) return duplicate.id;
+      const nowEpoch = Date.now();
+      const customerId = `cust_${nowEpoch}_${Math.random().toString(36).slice(2, 7)}`;
+      const cleanPhone = toEnglishDigits(params.customerPhone || '')
+        .trim()
+        .slice(0, SCHEMA_LIMITS.PHONE_MAX);
+      const record: CustomerRecord = {
+        id: customerId,
+        name: cleanName,
+        phone: cleanPhone,
+        parentPhone: '',
+        accountBalance: 0,
+        visitsCount: 1,
+        totalPlayedMinutes: playedMinutes,
+        loyaltyMinutes: playedMinutes,
+        totalSpent: spent,
+        freeHoursRedeemed: 0,
+        defaultDiscountPercent: 0,
+        note: '',
+        lastVisitJalali: stamp.jalaliDate,
+        createdAtMs: nowEpoch,
+      };
+      customersRef.current = [record, ...customersRef.current];
+      setCustomers((prev) => [record, ...prev]);
+      if (activeWorkspaceId) {
+        const path = `workspaces/${activeWorkspaceId}/customers/${customerId}`;
+        try {
+          await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId), {
+            ownerId: activeWorkspaceId,
+            name: record.name,
+            phone: record.phone,
+            parentPhone: '',
+            accountBalance: 0,
+            visitsCount: record.visitsCount,
+            totalPlayedMinutes: record.totalPlayedMinutes,
+            loyaltyMinutes: record.loyaltyMinutes,
+            totalSpent: record.totalSpent,
+            freeHoursRedeemed: record.freeHoursRedeemed,
+            defaultDiscountPercent: record.defaultDiscountPercent,
+            note: record.note,
+            lastVisitJalali: record.lastVisitJalali,
+            createdAtMs: record.createdAtMs,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, path);
+        }
+      }
+      return customerId;
+    }
+    return null;
+  };
+
+  const handleConfirmPayment = async (
+    params: {
+      station: StationState;
+      method: PaymentMethod;
+      finalAmount: number;
+      elapsedSeconds: number;
+      posRef: string;
+      note: string;
+    } & CheckoutLoyaltyPayload,
+  ) => {
+    const now = new Date();
+    const stamp = getJalaliStamp(now);
+    await createTransaction({
+      stationNumber: params.station.stationNumber,
+      type: 'session',
+      controllers: params.station.controllers,
+      mode: params.station.mode,
+      startTimeMs: params.station.startTimeMs,
+      endTimeMs: now.getTime(),
+      durationSeconds: params.elapsedSeconds,
+      amount: params.finalAmount,
+      paymentMethod: params.method,
+      posRef: params.posRef,
+      jalaliDate: stamp.jalaliDate,
+      jalaliMonth: stamp.jalaliMonth,
+      jalaliTime: stamp.jalaliTime,
+      note: params.note,
+    });
+
+    await accrueCustomerLoyalty({
+      customerId: params.customerId,
+      customerName: params.station.customerName,
+      customerPhone: params.customerPhone,
+      saveNewCustomer: params.saveNewCustomer,
+      elapsedSeconds: params.elapsedSeconds,
+      spentAmount: params.finalAmount,
+      redeemedFreeHour: params.redeemedFreeHour,
+    });
+
+    if (settings.soundEnabled) playActionChime('checkout');
+    await resetStationToIdle(params.station.stationNumber);
+    void recordActivityAlert({
+      stationNumber: params.station.stationNumber,
+      category: 'transaction',
+      actionTitle: `تسویه حساب (${getPaymentMethodLabel(params.method)})`,
+      details: `دستگاه ${params.station.stationNumber} به مبلغ ${formatToman(params.finalAmount)} تومان تسویه شد`,
+    });
+    setCheckoutReq(null);
+  };
+
+  const handleConfirmSplitPayment = async (params: SplitPaymentParams) => {
+    const now = new Date();
+    const nowEpoch = now.getTime();
+    const stamp = getJalaliStamp(now);
+    const stationNum = params.station.stationNumber;
+    const currentSt =
+      stationsRef.current.find((s) => s.stationNumber === stationNum) ?? params.station;
+    const cleanedRef = toEnglishDigits(params.posRef || '')
+      .trim()
+      .slice(0, SCHEMA_LIMITS.POS_REF_MAX);
+    const safeDuration = Math.max(
+      0,
+      Math.min(864000, Math.floor(Number(params.elapsedSeconds) || 0)),
+    );
+    const legs = (
+      [
+        { method: 'cash' as PaymentMethod, amount: Math.max(0, Math.round(params.cashAmount)) },
+        { method: 'pos' as PaymentMethod, amount: Math.max(0, Math.round(params.posAmount)) },
+        {
+          method: 'card_to_card' as PaymentMethod,
+          amount: Math.max(0, Math.round(params.cardToCardAmount)),
+        },
+      ]
+    ).filter((l) => l.amount > 0);
+    const debtAmt = Math.max(0, Math.round(params.debtAmount));
+
+    const idleStation: StationState = {
+      stationNumber: stationNum,
+      status: 'idle',
+      mode: 'timed',
+      controllers: currentSt.controllers,
+      startTimeMs: 0,
+      targetEndTimeMs: 0,
+      durationMinutes: 60,
+      isPaused: false,
+      pausedAtMs: 0,
+      accumulatedPausedMs: 0,
+      alarmSound: currentSt.alarmSound,
+      customerName: '',
+      roundingMode: 'none',
+      buffetAmount: 0,
+      buffetSummary: '',
+      extraRounds: 0,
+      coPlayer: createDefaultCoPlayer(),
+    };
+
+    const baseNote = params.note.trim();
+    const newTxRecords: TransactionRecord[] = legs.map((leg, idx) => ({
+      id: `tx_${nowEpoch}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
+      stationNumber: stationNum,
+      type: 'session',
+      controllers: params.station.controllers,
+      mode: params.station.mode,
+      startTimeMs: params.station.startTimeMs,
+      endTimeMs: nowEpoch,
+      durationSeconds: idx === 0 ? safeDuration : 0,
+      amount: leg.amount,
+      paymentMethod: leg.method,
+      posRef: leg.method === 'cash' ? '' : cleanedRef,
+      jalaliDate: stamp.jalaliDate,
+      jalaliMonth: stamp.jalaliMonth,
+      jalaliTime: stamp.jalaliTime,
+      note: (baseNote ? `ترکیبی | ${baseNote}` : 'پرداخت ترکیبی').slice(
+        0,
+        SCHEMA_LIMITS.TX_NOTE_MAX,
+      ),
+    }));
+
+    const newDebtorRecord: DebtorRecord | null =
+      debtAmt > 0
+        ? {
+            id: `deb_${nowEpoch}_${Math.random().toString(36).slice(2, 7)}`,
+            firstName: params.firstName.trim().slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
+            lastName: params.lastName.trim().slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
+            phone: toEnglishDigits(params.phone).trim().slice(0, SCHEMA_LIMITS.PHONE_MAX),
+            amount: debtAmt,
+            originalAmount: debtAmt,
+            stationNumber: stationNum,
+            jalaliDate: stamp.jalaliDate,
+            jalaliTime: stamp.jalaliTime,
+            status: 'unpaid',
+            note: (baseNote ? `باقیمانده ترکیبی | ${baseNote}` : 'باقیمانده پرداخت ترکیبی').slice(
+              0,
+              SCHEMA_LIMITS.DEBTOR_NOTE_MAX,
+            ),
+          }
+        : null;
+
+    if (!activeWorkspaceId) {
+      if (newTxRecords.length > 0) {
+        setTransactions((prev) => [...newTxRecords, ...prev]);
+      }
+      if (newDebtorRecord) {
+        setDebtors((prev) => [newDebtorRecord, ...prev]);
+      }
+      setStations((prev) =>
+        prev.map((s) => (s.stationNumber === stationNum ? idleStation : s)),
+      );
+    } else {
+      const batch = writeBatch(db);
+      for (const tx of newTxRecords) {
+        batch.set(doc(db, 'workspaces', activeWorkspaceId, 'transactions', tx.id), {
+          ownerId: activeWorkspaceId,
+          stationNumber: tx.stationNumber,
+          type: tx.type,
+          controllers: tx.controllers,
+          mode: tx.mode,
+          startTimeMs: tx.startTimeMs,
+          endTimeMs: tx.endTimeMs,
+          durationSeconds: tx.durationSeconds,
+          amount: tx.amount,
+          paymentMethod: tx.paymentMethod,
+          posRef: tx.posRef,
+          jalaliDate: tx.jalaliDate,
+          jalaliMonth: tx.jalaliMonth,
+          jalaliTime: tx.jalaliTime,
+          note: tx.note,
+          createdAt: serverTimestamp(),
+        });
+      }
+      if (newDebtorRecord) {
+        batch.set(doc(db, 'workspaces', activeWorkspaceId, 'debtors', newDebtorRecord.id), {
+          ownerId: activeWorkspaceId,
+          firstName: newDebtorRecord.firstName,
+          lastName: newDebtorRecord.lastName,
+          phone: newDebtorRecord.phone,
+          amount: newDebtorRecord.amount,
+          originalAmount: newDebtorRecord.originalAmount,
+          stationNumber: newDebtorRecord.stationNumber,
+          jalaliDate: newDebtorRecord.jalaliDate,
+          jalaliTime: newDebtorRecord.jalaliTime,
+          status: newDebtorRecord.status,
+          note: newDebtorRecord.note,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      batch.set(
+        doc(db, 'workspaces', activeWorkspaceId, 'stations', String(stationNum)),
+        buildFirestoreStationPayload(activeWorkspaceId, idleStation),
+      );
+      try {
+        await batch.commit();
+        setStations((prev) =>
+          prev.map((s) => (s.stationNumber === stationNum ? idleStation : s)),
+        );
+      } catch (err) {
+        handleFirestoreError(
+          err,
+          OperationType.WRITE,
+          `workspaces/${activeWorkspaceId}/split-checkout`,
+        );
+        throw err;
+      }
+    }
+
+    const paidTotal = legs.reduce((sum, l) => sum + l.amount, 0);
+    const resolvedCustomerId = await accrueCustomerLoyalty({
+      customerId: params.customerId,
+      customerName: params.station.customerName,
+      customerPhone: params.customerPhone || params.phone,
+      saveNewCustomer: params.saveNewCustomer,
+      elapsedSeconds: params.elapsedSeconds,
+      spentAmount: paidTotal,
+      redeemedFreeHour: params.redeemedFreeHour,
+    });
+
+    if (debtAmt > 0 && params.addToCreditAccount !== false) {
+      const fullName = `${params.firstName.trim()} ${params.lastName.trim()}`.trim();
+      await applyCustomerCreditMovement({
+        customerId: resolvedCustomerId,
+        allowAutoCreate: true,
+        fallbackName: fullName || params.station.customerName,
+        fallbackPhone: params.phone,
+        type: 'charge',
+        amount: debtAmt,
+        paymentMethod: 'none',
+        callerPhone: '',
+        note: baseNote ? `باقیمانده ترکیبی | ${baseNote}` : 'باقیمانده پرداخت ترکیبی',
+        stationNumber: stationNum,
+        requestToken: `split_${stationNum}_${nowEpoch}`,
+      });
+    }
+
+    if (settings.soundEnabled) playActionChime('checkout');
+    const summaryParts = [
+      ...legs.map((l) => `${getPaymentMethodLabel(l.method)}: ${formatToman(l.amount)}`),
+      debtAmt > 0 ? `بدهکار: ${formatToman(debtAmt)}` : '',
+    ].filter(Boolean);
+    void recordActivityAlert({
+      stationNumber: stationNum,
+      category: 'transaction',
+      actionTitle: 'تسویه پرداخت ترکیبی',
+      details: `دستگاه ${stationNum} (${summaryParts.join(' | ')})`.slice(
+        0,
+        SCHEMA_LIMITS.ALERT_DETAILS_MAX,
+      ),
+    });
+    setCheckoutReq(null);
+  };
+
+  const handleAddDebtor = async (
+    params: {
+      firstName: string;
+      lastName: string;
+      phone: string;
+      amount: number;
+      stationNumber: 0 | 1 | 2 | 3 | 4;
+      note: string;
+    },
+    silentAlert = false,
+  ) => {
+    const stamp = getJalaliStamp(new Date());
+    const debtorId = `deb_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+    if (!activeWorkspaceId) {
+      setDebtors((prev) => [
+        {
+          id: debtorId,
+          firstName: params.firstName,
+          lastName: params.lastName,
+          phone: params.phone,
+          amount: params.amount,
+          originalAmount: params.amount,
+          stationNumber: params.stationNumber,
+          jalaliDate: stamp.jalaliDate,
+          jalaliTime: stamp.jalaliTime,
+          status: 'unpaid',
+          note: params.note,
+        },
+        ...prev,
+      ]);
+    } else {
+      const path = `workspaces/${activeWorkspaceId}/debtors/${debtorId}`;
+      try {
+        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'debtors', debtorId), {
+          ownerId: activeWorkspaceId,
+          firstName: params.firstName.slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
+          lastName: params.lastName.slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
+          phone: toEnglishDigits(params.phone).slice(0, SCHEMA_LIMITS.PHONE_MAX),
+          amount: params.amount,
+          originalAmount: params.amount,
+          stationNumber: params.stationNumber,
+          jalaliDate: stamp.jalaliDate,
+          jalaliTime: stamp.jalaliTime,
+          status: 'unpaid',
+          note: params.note.slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, path);
+      }
+    }
+
+    if (!silentAlert) {
+      void recordActivityAlert({
+        stationNumber: params.stationNumber,
+        category: 'debtor',
+        actionTitle: `ثبت بدهکار (${params.firstName} ${params.lastName})`,
+        details: `مبلغ ${formatToman(params.amount)} تومان در دفتر بدهکاران ثبت شد`,
+      });
+    }
+  };
+
+  const handleConfirmDebtorFromStation = async (
+    params: {
+      station: StationState;
+      firstName: string;
+      lastName: string;
+      phone: string;
+      amount: number;
+      note: string;
+    } & CheckoutLoyaltyPayload,
+  ) => {
+    await handleAddDebtor(
+      {
+        firstName: params.firstName,
+        lastName: params.lastName,
+        phone: params.phone,
+        amount: params.amount,
+        stationNumber: params.station.stationNumber,
+        note: params.note,
+      },
+      true,
+    );
+    const resolvedCustomerId = await accrueCustomerLoyalty({
+      customerId: params.customerId,
+      customerName: params.station.customerName,
+      customerPhone: params.customerPhone || params.phone,
+      saveNewCustomer: params.saveNewCustomer,
+      elapsedSeconds: checkoutReq?.elapsedSeconds ?? 0,
+      spentAmount: 0,
+      redeemedFreeHour: params.redeemedFreeHour,
+    });
+    if (params.amount > 0 && params.addToCreditAccount !== false) {
+      const fullName = `${params.firstName.trim()} ${params.lastName.trim()}`.trim();
+      await applyCustomerCreditMovement({
+        customerId: resolvedCustomerId,
+        allowAutoCreate: true,
+        fallbackName: fullName || params.station.customerName,
+        fallbackPhone: params.phone,
+        type: 'charge',
+        amount: params.amount,
+        paymentMethod: 'none',
+        callerPhone: '',
+        note: params.note || `بازی دستگاه ${params.station.stationNumber}`,
+        stationNumber: params.station.stationNumber,
+        requestToken: `debt_${params.station.stationNumber}_${Date.now()}`,
+      });
+    }
+    await resetStationToIdle(params.station.stationNumber);
+    void recordActivityAlert({
+      stationNumber: params.station.stationNumber,
+      category: 'debtor',
+      actionTitle: `انتقال بدهی (${params.firstName} ${params.lastName})`,
+      details: `حساب دستگاه ${params.station.stationNumber} به مبلغ ${formatToman(params.amount)} تومان به بدهکاران منتقل شد`,
+    });
+    setCheckoutReq(null);
+  };
+
+  const handleSettleDebtor = async (
+    debtor: DebtorRecord,
+    paidAmount: number,
+    method: PaymentMethod,
+    posRef = '',
+  ) => {
+    const remaining = Math.max(0, debtor.amount - paidAmount);
+    const nextStatus = remaining === 0 ? 'paid' : 'partial';
+    const now = new Date();
+    const stamp = getJalaliStamp(now);
+    const cleanedRef =
+      method === 'pos' || method === 'card_to_card'
+        ? toEnglishDigits(posRef).trim().slice(0, SCHEMA_LIMITS.POS_REF_MAX)
+        : '';
+
+    if (!activeWorkspaceId) {
+      setDebtors((prev) =>
+        prev.map((d) =>
+          d.id === debtor.id
+            ? { ...d, amount: remaining, status: nextStatus }
+            : d,
+        ),
+      );
+    } else {
+      const path = `workspaces/${activeWorkspaceId}/debtors/${debtor.id}`;
+      try {
+        await updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'debtors', debtor.id), {
+          amount: remaining,
+          status: nextStatus,
+          note: debtor.note,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      }
+    }
+
+    await createTransaction({
+      stationNumber: debtor.stationNumber,
+      type: 'debt_payment',
+      controllers: 2,
+      mode: 'debt',
+      startTimeMs: now.getTime(),
+      endTimeMs: now.getTime(),
+      durationSeconds: 0,
+      amount: paidAmount,
+      paymentMethod: method,
+      posRef: cleanedRef,
+      jalaliDate: stamp.jalaliDate,
+      jalaliMonth: stamp.jalaliMonth,
+      jalaliTime: stamp.jalaliTime,
+      note: `تسویه بدهی ${debtor.firstName} ${debtor.lastName}`,
+    });
+
+    void recordActivityAlert({
+      stationNumber: debtor.stationNumber,
+      category: 'debtor',
+      actionTitle: `تسویه بدهی (${debtor.firstName} ${debtor.lastName})`,
+      details: `مبلغ ${formatToman(paidAmount)} تومان (${getPaymentMethodLabel(method)}) ثبت شد`,
+    });
+  };
+
+  const handleDeleteDebtor = async (debtorId: string) => {
+    const target = debtors.find((d) => d.id === debtorId);
+    if (!activeWorkspaceId) {
+      setDebtors((prev) => prev.filter((d) => d.id !== debtorId));
+    } else {
+      const path = `workspaces/${activeWorkspaceId}/debtors/${debtorId}`;
+      try {
+        await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'debtors', debtorId));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, path);
+      }
+    }
+    void recordActivityAlert({
+      stationNumber: target?.stationNumber ?? 0,
+      category: 'debtor',
+      actionTitle: 'حذف پرونده بدهکار',
+      details: target
+        ? `پرونده بدهی «${target.firstName} ${target.lastName}» (${formatToman(target.amount)} تومان) حذف شد`
+        : 'یک پرونده بدهی حذف شد',
+    });
+  };
+
+  const handleDeleteTransaction = async (txId: string) => {
+    const target = transactions.find((t) => t.id === txId);
+    if (!activeWorkspaceId) {
+      setTransactions((prev) => prev.filter((t) => t.id !== txId));
+    } else {
+      const path = `workspaces/${activeWorkspaceId}/transactions/${txId}`;
+      try {
+        await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'transactions', txId));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, path);
+      }
+    }
+    void recordActivityAlert({
+      stationNumber: target?.stationNumber ?? 0,
+      category: 'transaction',
+      actionTitle: 'حذف تراکنش مالی',
+      details: target
+        ? `تراکنش ${formatToman(target.amount)} تومانی (${target.jalaliDate} ${target.jalaliTime}) حذف شد`
+        : 'یک رکورد تراکنش از گزارش حذف شد',
+    });
+  };
+
+  const handleSaveSettings = async (next: ShopSettings) => {
+    const prev = settings;
+    setSettings(next);
+    if (activeWorkspaceId) {
+      const path = `workspaces/${activeWorkspaceId}/config/settings`;
+      try {
+        await setDoc(
+          doc(db, 'workspaces', activeWorkspaceId, 'config', 'settings'),
+          buildFirestoreSettingsPayload(activeWorkspaceId, next),
+        );
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, path);
+      }
+    }
+
+    const changedParts: string[] = [];
+    if (
+      prev.rate2Controllers !== next.rate2Controllers ||
+      prev.rate3Controllers !== next.rate3Controllers ||
+      prev.rate4Controllers !== next.rate4Controllers
+    ) {
+      changedParts.push('نرخ ساعتی دسته‌ها');
+    }
+    if (
+      prev.overtimeRatePerHour !== next.overtimeRatePerHour ||
+      prev.extraRoundPrice !== next.extraRoundPrice ||
+      prev.coPlayerRatePerHour !== next.coPlayerRatePerHour
+    ) {
+      changedParts.push('نرخ وقت اضافه و هم‌بازی');
+    }
+    if (prev.dailyCostPerConsole !== next.dailyCostPerConsole) {
+      changedParts.push('هزینه روزانه');
+    }
+    if (prev.roundingStep !== next.roundingStep) {
+      changedParts.push('گام گرد کردن مبلغ');
+    }
+    if (prev.soundEnabled !== next.soundEnabled) {
+      changedParts.push(next.soundEnabled ? 'روشن کردن زنگ‌ها' : 'بی‌صدا کردن زنگ‌ها');
+    }
+    if (prev.posMode !== next.posMode || prev.posEndpoint !== next.posEndpoint) {
+      changedParts.push('تنظیمات کارت‌خوان پوز');
+    }
+    if (prev.coOwnerEmail !== next.coOwnerEmail) {
+      changedParts.push('ایمیل همگام‌سازی');
+    }
+    if (prev.tamperAlertsEnabled !== next.tamperAlertsEnabled) {
+      changedParts.push(
+        next.tamperAlertsEnabled
+          ? 'فعال‌سازی هشدار زنده گوشی'
+          : 'خاموش کردن هشدار زنده گوشی',
+      );
+    }
+
+    if (changedParts.length > 0) {
+      void recordActivityAlert({
+        stationNumber: 0,
+        category: 'settings',
+        actionTitle: 'تغییر تنظیمات نرم‌افزار',
+        details: `بخش‌های تغییر یافته: ${changedParts.join('، ')}`,
+      });
+    }
+  };
+
+  const handlePreviewSettings = (next: ShopSettings) => {
+    setSettings(next);
+    persistDualJson(LOCAL_KEYS.SETTINGS, next);
+  };
+
+  const handleQuickBgColorChange = (rawColor: string, immediate = false) => {
+    const next: ShopSettings = {
+      ...settingsRef.current,
+      backgroundId: 'solid-color',
+      bgColor: sanitizeColorHex(rawColor, DEFAULT_SHOP_SETTINGS.bgColor || '#080d14'),
+    };
+    handlePreviewSettings(next);
+    if (quickBgSaveTimerRef.current !== null) {
+      window.clearTimeout(quickBgSaveTimerRef.current);
+      quickBgSaveTimerRef.current = null;
+    }
+    if (immediate) {
+      void handleSaveSettings(next);
+    } else {
+      quickBgSaveTimerRef.current = window.setTimeout(() => {
+        quickBgSaveTimerRef.current = null;
+        void handleSaveSettings(next);
+      }, 360);
+    }
+  };
+
+  const handleUploadCustomBgImage = (dataUrl: string) => {
+    persistDualString(LOCAL_KEYS.CUSTOM_BG_IMAGE, dataUrl);
+    setCustomBgImage(dataUrl);
+  };
+
+  const handleRemoveCustomBgImage = () => {
+    persistDualString(LOCAL_KEYS.CUSTOM_BG_IMAGE, '');
+    setCustomBgImage('');
+  };
+
+  const handleAddWaitlist = async (params: {
+    customerName: string;
+    phone: string;
+    controllers: ControllerCount;
+    preferredMinutes: number;
+    note: string;
+  }) => {
+    const nowEpoch = Date.now();
+    const stamp = getJalaliStamp(new Date(nowEpoch));
+    const entryId = `wl_${nowEpoch}_${Math.random().toString(36).slice(2, 7)}`;
+    const entry: WaitlistEntry = {
+      id: entryId,
+      customerName: params.customerName.trim().slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+      phone: toEnglishDigits(params.phone).trim().slice(0, SCHEMA_LIMITS.PHONE_MAX),
+      controllers: params.controllers,
+      preferredMinutes: Math.max(
+        0,
+        Math.min(SCHEMA_LIMITS.MAX_DURATION_MIN, Math.round(params.preferredMinutes)),
+      ),
+      note: params.note.trim().slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+      jalaliDate: stamp.jalaliDate,
+      jalaliTime: stamp.jalaliTime,
+      createdAtMs: nowEpoch,
+    };
+    setWaitlist((prev) => [...prev, entry]);
+    if (activeWorkspaceId) {
+      const path = `workspaces/${activeWorkspaceId}/waitlist/${entryId}`;
+      try {
+        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'waitlist', entryId), {
+          ownerId: activeWorkspaceId,
+          customerName: entry.customerName,
+          phone: entry.phone,
+          controllers: entry.controllers,
+          preferredMinutes: entry.preferredMinutes,
+          note: entry.note,
+          jalaliDate: entry.jalaliDate,
+          jalaliTime: entry.jalaliTime,
+          createdAtMs: entry.createdAtMs,
+          createdAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, path);
+      }
+    }
+    void recordActivityAlert({
+      stationNumber: 0,
+      category: 'waitlist',
+      actionTitle: 'ثبت در صف انتظار',
+      details: `«${entry.customerName}» (${entry.controllers} دسته) به صف انتظار اضافه شد`,
+    });
+  };
+
+  const handleDeleteWaitlist = async (entryId: string) => {
+    setWaitlist((prev) => prev.filter((e) => e.id !== entryId));
+    if (!activeWorkspaceId) return;
+    const path = `workspaces/${activeWorkspaceId}/waitlist/${entryId}`;
+    try {
+      await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'waitlist', entryId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleSeatWaitlist = async (
+    entry: WaitlistEntry,
+    stationNumber: 1 | 2 | 3 | 4,
+  ) => {
+    const mode: SessionMode = entry.preferredMinutes > 0 ? 'timed' : 'open';
+    await handleStartStation(
+      stationNumber,
+      mode,
+      entry.controllers,
+      entry.preferredMinutes > 0 ? entry.preferredMinutes : 0,
+      entry.customerName,
+    );
+    await handleDeleteWaitlist(entry.id);
+    setShowToolsModal(false);
+  };
+
+  const handleAddCustomer = async (params: {
+    name: string;
+    phone: string;
+    defaultDiscountPercent: number;
+    note: string;
+  }) => {
+    const nowEpoch = Date.now();
+    const customerId = `cust_${nowEpoch}_${Math.random().toString(36).slice(2, 7)}`;
+    const record: CustomerRecord = {
+      id: customerId,
+      name: params.name.trim().slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+      phone: toEnglishDigits(params.phone).trim().slice(0, SCHEMA_LIMITS.PHONE_MAX),
+      parentPhone: '',
+      accountBalance: 0,
+      visitsCount: 0,
+      totalPlayedMinutes: 0,
+      loyaltyMinutes: 0,
+      totalSpent: 0,
+      freeHoursRedeemed: 0,
+      defaultDiscountPercent: Math.max(
+        0,
+        Math.min(100, Math.round(params.defaultDiscountPercent || 0)),
+      ),
+      note: params.note.trim().slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+      lastVisitJalali: '',
+      createdAtMs: nowEpoch,
+    };
+    customersRef.current = [record, ...customersRef.current];
+    setCustomers((prev) => [record, ...prev]);
+    if (activeWorkspaceId) {
+      const path = `workspaces/${activeWorkspaceId}/customers/${customerId}`;
+      try {
+        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId), {
+          ownerId: activeWorkspaceId,
+          name: record.name,
+          phone: record.phone,
+          parentPhone: '',
+          accountBalance: 0,
+          visitsCount: 0,
+          totalPlayedMinutes: 0,
+          loyaltyMinutes: 0,
+          totalSpent: 0,
+          freeHoursRedeemed: 0,
+          defaultDiscountPercent: record.defaultDiscountPercent,
+          note: record.note,
+          lastVisitJalali: '',
+          createdAtMs: record.createdAtMs,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, path);
+      }
+    }
+    void recordActivityAlert({
+      stationNumber: 0,
+      category: 'customer',
+      actionTitle: 'ثبت مشتری ثابت',
+      details: `«${record.name}» در باشگاه مشتریان ثبت شد`,
+    });
+  };
+
+  const handleUpdateCustomer = async (
+    customerId: string,
+    params: {
+      name: string;
+      phone: string;
+      defaultDiscountPercent: number;
+      note: string;
+    },
+  ) => {
+    const clean = {
+      name: params.name.trim().slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+      phone: toEnglishDigits(params.phone).trim().slice(0, SCHEMA_LIMITS.PHONE_MAX),
+      defaultDiscountPercent: Math.max(
+        0,
+        Math.min(100, Math.round(params.defaultDiscountPercent || 0)),
+      ),
+      note: params.note.trim().slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+    };
+    setCustomers((prev) =>
+      prev.map((c) => (c.id === customerId ? { ...c, ...clean } : c)),
+    );
+    if (!activeWorkspaceId) return;
+    const path = `workspaces/${activeWorkspaceId}/customers/${customerId}`;
+    try {
+      await updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId), {
+        name: clean.name,
+        phone: clean.phone,
+        defaultDiscountPercent: clean.defaultDiscountPercent,
+        note: clean.note,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleDeleteCustomer = async (customerId: string) => {
+    setCustomers((prev) => prev.filter((c) => c.id !== customerId));
+    if (!activeWorkspaceId) return;
+    const path = `workspaces/${activeWorkspaceId}/customers/${customerId}`;
+    try {
+      await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const applyCustomerCreditMovement = async (params: {
+    customerId?: string | null;
+    allowAutoCreate?: boolean;
+    fallbackName?: string;
+    fallbackPhone?: string;
+    parentPhone?: string;
+    type: CreditEntryType;
+    amount: number;
+    paymentMethod: PaymentMethod | 'none';
+    posRef?: string;
+    callerPhone: string;
+    note: string;
+    stationNumber?: 0 | 1 | 2 | 3 | 4;
+    recordInRevenue?: boolean;
+    requestToken: string;
+  }): Promise<{
+    ok: boolean;
+    error?: string;
+    customerId?: string;
+    customerName?: string;
+    amount?: number;
+    balanceAfter?: number;
+  }> => {
+    const cleanAmount = Math.max(
+      0,
+      Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(params.amount) || 0)),
+    );
+    if (cleanAmount <= 0) {
+      return { ok: false, error: 'مبلغ باید بیشتر از صفر باشد.' };
+    }
+
+    const sanitizedToken = toEnglishDigits(params.requestToken || '')
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 48);
+    const entryId = `cl_${sanitizedToken || `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`}`;
+
+    if (
+      inFlightCreditTokensRef.current.has(entryId) ||
+      creditLedgerRef.current.some((e) => e.id === entryId)
+    ) {
+      return { ok: false, error: 'این تراکنش قبلاً تأیید و ثبت شده است.' };
+    }
+
+    inFlightCreditTokensRef.current.add(entryId);
+    try {
+      const cleanFallbackName = (params.fallbackName || '')
+        .trim()
+        .slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX);
+      const cleanFallbackPhone = toEnglishDigits(params.fallbackPhone || '')
+        .trim()
+        .slice(0, SCHEMA_LIMITS.PHONE_MAX);
+      const cleanParentPhone = toEnglishDigits(params.parentPhone || '')
+        .trim()
+        .slice(0, SCHEMA_LIMITS.PHONE_MAX);
+      const cleanCallerPhone = toEnglishDigits(params.callerPhone || '')
+        .trim()
+        .slice(0, SCHEMA_LIMITS.PHONE_MAX);
+      const cleanNote = (params.note || '')
+        .trim()
+        .slice(0, SCHEMA_LIMITS.ALERT_DETAILS_MAX);
+      const stationNumber = (params.stationNumber ?? 0) as 0 | 1 | 2 | 3 | 4;
+
+      let existing = params.customerId
+        ? customersRef.current.find((c) => c.id === params.customerId)
+        : undefined;
+      if (!existing && cleanFallbackName) {
+        const lower = cleanFallbackName.toLowerCase();
+        existing = customersRef.current.find((c) => c.name.trim().toLowerCase() === lower);
+      }
+      if (!existing && params.allowAutoCreate && cleanFallbackPhone.length >= SCHEMA_LIMITS.PHONE_MIN) {
+        existing = customersRef.current.find(
+          (c) => toEnglishDigits(c.phone || '').trim() === cleanFallbackPhone,
+        );
+      }
+
+      if (!existing && (!params.allowAutoCreate || !cleanFallbackName)) {
+        return { ok: false, error: 'پروفایل مشتری پیدا نشد.' };
+      }
+
+      const now = new Date();
+      const nowEpoch = now.getTime();
+      const stamp = getJalaliStamp(now);
+      const delta = params.type === 'charge' ? -cleanAmount : cleanAmount;
+      const prevBalance = existing ? Math.round(Number(existing.accountBalance) || 0) : 0;
+      const nextBalance = Math.max(
+        -SCHEMA_LIMITS.MAX_AMOUNT,
+        Math.min(SCHEMA_LIMITS.MAX_AMOUNT, prevBalance + delta),
+      );
+
+      let targetCustomer: CustomerRecord;
+      const isNewCustomer = !existing;
+      if (existing) {
+        targetCustomer = {
+          ...existing,
+          accountBalance: nextBalance,
+          parentPhone: cleanParentPhone || existing.parentPhone || '',
+        };
+      } else {
+        targetCustomer = {
+          id: `cust_${nowEpoch}_${Math.random().toString(36).slice(2, 7)}`,
+          name: cleanFallbackName,
+          phone: cleanFallbackPhone,
+          parentPhone: cleanParentPhone,
+          accountBalance: nextBalance,
+          visitsCount: 0,
+          totalPlayedMinutes: 0,
+          loyaltyMinutes: 0,
+          totalSpent: 0,
+          freeHoursRedeemed: 0,
+          defaultDiscountPercent: 0,
+          note: '',
+          lastVisitJalali: stamp.jalaliDate,
+          createdAtMs: nowEpoch,
+        };
+      }
+
+      const cleanedRef =
+        params.paymentMethod === 'pos' || params.paymentMethod === 'card_to_card'
+          ? toEnglishDigits(params.posRef || '').trim().slice(0, SCHEMA_LIMITS.POS_REF_MAX)
+          : '';
+      const ledgerNote = (
+        cleanedRef ? [cleanNote, `پیگیری: ${cleanedRef}`].filter(Boolean).join(' | ') : cleanNote
+      ).slice(0, SCHEMA_LIMITS.ALERT_DETAILS_MAX);
+
+      const ledgerEntry: CreditLedgerEntry = {
+        id: entryId,
+        customerId: targetCustomer.id,
+        customerName: targetCustomer.name,
+        type: params.type,
+        amount: cleanAmount,
+        balanceAfter: nextBalance,
+        paymentMethod: params.paymentMethod,
+        callerPhone: cleanCallerPhone,
+        note: ledgerNote,
+        status: 'confirmed',
+        stationNumber,
+        jalaliDate: stamp.jalaliDate,
+        jalaliTime: stamp.jalaliTime,
+        createdAtMs: nowEpoch,
+      };
+
+      const shouldRecordTx =
+        params.type === 'parent_deposit' &&
+        Boolean(params.recordInRevenue) &&
+        (params.paymentMethod === 'cash' ||
+          params.paymentMethod === 'pos' ||
+          params.paymentMethod === 'card_to_card');
+
+      const txRecord: TransactionRecord | null = shouldRecordTx
+        ? {
+            id: `tx_dep_${entryId.slice(3, 44)}`,
+            stationNumber: 0,
+            type: 'debt_payment',
+            controllers: 1,
+            mode: 'debt',
+            startTimeMs: nowEpoch,
+            endTimeMs: nowEpoch,
+            durationSeconds: 0,
+            amount: cleanAmount,
+            paymentMethod: params.paymentMethod as PaymentMethod,
+            posRef: cleanedRef,
+            jalaliDate: stamp.jalaliDate,
+            jalaliMonth: stamp.jalaliMonth,
+            jalaliTime: stamp.jalaliTime,
+            note: `واریز اولیا: ${targetCustomer.name}${cleanNote ? ` | ${cleanNote}` : ''}`.slice(
+              0,
+              SCHEMA_LIMITS.TX_NOTE_MAX,
+            ),
+          }
+        : null;
+
+      if (activeWorkspaceId) {
+        const batch = writeBatch(db);
+        const customerDocRef = doc(
+          db,
+          'workspaces',
+          activeWorkspaceId,
+          'customers',
+          targetCustomer.id,
+        );
+        if (isNewCustomer) {
+          batch.set(customerDocRef, {
+            ownerId: activeWorkspaceId,
+            name: targetCustomer.name,
+            phone: targetCustomer.phone,
+            parentPhone: targetCustomer.parentPhone || '',
+            accountBalance: targetCustomer.accountBalance ?? 0,
+            visitsCount: 0,
+            totalPlayedMinutes: 0,
+            loyaltyMinutes: 0,
+            totalSpent: 0,
+            freeHoursRedeemed: 0,
+            defaultDiscountPercent: 0,
+            note: '',
+            lastVisitJalali: targetCustomer.lastVisitJalali,
+            createdAtMs: targetCustomer.createdAtMs,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const updatePayload: Record<string, unknown> = {
+            accountBalance: nextBalance,
+            updatedAt: serverTimestamp(),
+          };
+          if (cleanParentPhone) {
+            updatePayload.parentPhone = cleanParentPhone;
+          }
+          batch.update(customerDocRef, updatePayload);
+        }
+
+        batch.set(
+          doc(db, 'workspaces', activeWorkspaceId, 'creditLedger', ledgerEntry.id),
+          {
+            ownerId: activeWorkspaceId,
+            customerId: ledgerEntry.customerId,
+            customerName: ledgerEntry.customerName,
+            type: ledgerEntry.type,
+            amount: ledgerEntry.amount,
+            balanceAfter: ledgerEntry.balanceAfter,
+            paymentMethod: ledgerEntry.paymentMethod,
+            callerPhone: ledgerEntry.callerPhone,
+            note: ledgerEntry.note,
+            status: ledgerEntry.status,
+            stationNumber: ledgerEntry.stationNumber,
+            jalaliDate: ledgerEntry.jalaliDate,
+            jalaliTime: ledgerEntry.jalaliTime,
+            createdAtMs: ledgerEntry.createdAtMs,
+            createdAt: serverTimestamp(),
+          },
+        );
+
+        if (txRecord) {
+          batch.set(doc(db, 'workspaces', activeWorkspaceId, 'transactions', txRecord.id), {
+            ownerId: activeWorkspaceId,
+            stationNumber: txRecord.stationNumber,
+            type: txRecord.type,
+            controllers: txRecord.controllers,
+            mode: txRecord.mode,
+            startTimeMs: txRecord.startTimeMs,
+            endTimeMs: txRecord.endTimeMs,
+            durationSeconds: txRecord.durationSeconds,
+            amount: txRecord.amount,
+            paymentMethod: txRecord.paymentMethod,
+            posRef: txRecord.posRef,
+            jalaliDate: txRecord.jalaliDate,
+            jalaliMonth: txRecord.jalaliMonth,
+            jalaliTime: txRecord.jalaliTime,
+            note: txRecord.note,
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        try {
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(
+            err,
+            OperationType.WRITE,
+            `workspaces/${activeWorkspaceId}/creditLedger/${ledgerEntry.id}`,
+          );
+          return { ok: false, error: 'ذخیره در فضای ابری با خطا مواجه شد.' };
+        }
+      }
+
+      if (isNewCustomer) {
+        customersRef.current = [targetCustomer, ...customersRef.current];
+        setCustomers((prev) =>
+          prev.some((c) => c.id === targetCustomer.id) ? prev : [targetCustomer, ...prev],
+        );
+      } else {
+        customersRef.current = customersRef.current.map((c) =>
+          c.id === targetCustomer.id ? targetCustomer : c,
+        );
+        setCustomers((prev) =>
+          prev.map((c) => (c.id === targetCustomer.id ? targetCustomer : c)),
+        );
+      }
+
+      creditLedgerRef.current = [ledgerEntry, ...creditLedgerRef.current].slice(0, 500);
+      setCreditLedger((prev) =>
+        prev.some((e) => e.id === ledgerEntry.id)
+          ? prev
+          : [ledgerEntry, ...prev].slice(0, 500),
+      );
+
+      if (txRecord && !activeWorkspaceId) {
+        setTransactions((prev) =>
+          prev.some((t) => t.id === txRecord.id) ? prev : [txRecord, ...prev],
+        );
+      }
+
+      return {
+        ok: true,
+        customerId: targetCustomer.id,
+        customerName: targetCustomer.name,
+        amount: cleanAmount,
+        balanceAfter: nextBalance,
+      };
+    } finally {
+      inFlightCreditTokensRef.current.delete(entryId);
+    }
+  };
+
+  const handleCreateCreditCustomer = async (params: {
+    name: string;
+    phone: string;
+    parentPhone: string;
+    initialType: 'none' | 'charge' | 'credit';
+    initialAmount: number;
+    note: string;
+    requestToken: string;
+  }): Promise<{ ok: boolean; error?: string; customerId?: string }> => {
+    const cleanName = params.name.trim().slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX);
+    const cleanPhone = toEnglishDigits(params.phone).trim().slice(0, SCHEMA_LIMITS.PHONE_MAX);
+    const cleanParent = toEnglishDigits(params.parentPhone)
+      .trim()
+      .slice(0, SCHEMA_LIMITS.PHONE_MAX);
+
+    if (!cleanName || cleanPhone.length < SCHEMA_LIMITS.PHONE_MIN) {
+      return { ok: false, error: 'نام مشتری و شماره تلفن معتبر الزامی است.' };
+    }
+
+    const duplicate = customersRef.current.find(
+      (c) => c.name.trim().toLowerCase() === cleanName.toLowerCase(),
+    );
+    if (duplicate) {
+      return { ok: false, error: `مشتری «${duplicate.name}» قبلاً در سیستم ثبت شده است.` };
+    }
+
+    if (params.initialType !== 'none' && params.initialAmount > 0) {
+      return applyCustomerCreditMovement({
+        allowAutoCreate: true,
+        fallbackName: cleanName,
+        fallbackPhone: cleanPhone,
+        parentPhone: cleanParent,
+        type: params.initialType,
+        amount: params.initialAmount,
+        paymentMethod: 'none',
+        callerPhone: '',
+        note: params.note || (params.initialType === 'charge' ? 'بدهی اولیه' : 'اعتبار اولیه'),
+        stationNumber: 0,
+        requestToken: params.requestToken,
+      });
+    }
+
+    const nowEpoch = Date.now();
+    const customerId = `cust_${nowEpoch}_${Math.random().toString(36).slice(2, 7)}`;
+    const record: CustomerRecord = {
+      id: customerId,
+      name: cleanName,
+      phone: cleanPhone,
+      parentPhone: cleanParent,
+      accountBalance: 0,
+      visitsCount: 0,
+      totalPlayedMinutes: 0,
+      loyaltyMinutes: 0,
+      totalSpent: 0,
+      freeHoursRedeemed: 0,
+      defaultDiscountPercent: 0,
+      note: '',
+      lastVisitJalali: '',
+      createdAtMs: nowEpoch,
+    };
+
+    if (activeWorkspaceId) {
+      const path = `workspaces/${activeWorkspaceId}/customers/${customerId}`;
+      try {
+        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId), {
+          ownerId: activeWorkspaceId,
+          name: record.name,
+          phone: record.phone,
+          parentPhone: record.parentPhone || '',
+          accountBalance: 0,
+          visitsCount: 0,
+          totalPlayedMinutes: 0,
+          loyaltyMinutes: 0,
+          totalSpent: 0,
+          freeHoursRedeemed: 0,
+          defaultDiscountPercent: 0,
+          note: '',
+          lastVisitJalali: '',
+          createdAtMs: record.createdAtMs,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, path);
+        return { ok: false, error: 'ذخیره مشتری در فضای ابری ناموفق بود.' };
+      }
+    }
+
+    customersRef.current = [record, ...customersRef.current];
+    setCustomers((prev) => [record, ...prev]);
+    void recordActivityAlert({
+      stationNumber: 0,
+      category: 'customer',
+      actionTitle: 'تعریف مشتری اعتباری',
+      details: `حساب اعتباری «${record.name}» (${record.phone}) ایجاد شد`,
+    });
+    return { ok: true, customerId };
+  };
+
+  const handleRecordCreditMovement = async (params: {
+    customerId: string;
+    type: Extract<CreditEntryType, 'charge' | 'credit'>;
+    amount: number;
+    note: string;
+    requestToken: string;
+  }) => {
+    const res = await applyCustomerCreditMovement({
+      customerId: params.customerId,
+      type: params.type,
+      amount: params.amount,
+      paymentMethod: 'none',
+      callerPhone: '',
+      note: params.note,
+      stationNumber: 0,
+      requestToken: params.requestToken,
+    });
+    if (res.ok && res.customerName && res.amount) {
+      void recordActivityAlert({
+        stationNumber: 0,
+        category: 'credit',
+        actionTitle:
+          params.type === 'charge'
+            ? `ثبت بدهی (${res.customerName})`
+            : `افزایش اعتبار (${res.customerName})`,
+        details: `${params.type === 'charge' ? 'بدهی' : 'اعتبار'} ${formatToman(res.amount)} تومان${params.note.trim() ? ` | ${params.note.trim()}` : ''}`.slice(
+          0,
+          SCHEMA_LIMITS.ALERT_DETAILS_MAX,
+        ),
+      });
+    }
+    return res;
+  };
+
+  const handleConfirmParentDeposit = async (params: {
+    customerId: string;
+    amount: number;
+    callerPhone: string;
+    paymentMethod: PaymentMethod;
+    posRef: string;
+    note: string;
+    recordInRevenue: boolean;
+    requestToken: string;
+  }) => {
+    const res = await applyCustomerCreditMovement({
+      customerId: params.customerId,
+      parentPhone: params.callerPhone,
+      type: 'parent_deposit',
+      amount: params.amount,
+      paymentMethod: params.paymentMethod,
+      posRef: params.posRef,
+      callerPhone: params.callerPhone,
+      note: params.note || 'تأیید واریز توسط اولیا با تماس تلفنی',
+      stationNumber: 0,
+      recordInRevenue: params.recordInRevenue,
+      requestToken: params.requestToken,
+    });
+    if (!res.ok || !res.customerName || !res.amount) {
+      return res;
+    }
+
+    if (settingsRef.current.soundEnabled) {
+      playActionChime('checkout');
+    }
+
+    const balAfter = res.balanceAfter ?? 0;
+    const balanceSummary =
+      balAfter === 0
+        ? 'مانده جدید: تسویه‌شده'
+        : balAfter < 0
+          ? `باقی‌مانده بدهی: ${formatToman(Math.abs(balAfter))} تومان`
+          : `اعتبار (طلبکار): +${formatToman(balAfter)} تومان`;
+
+    const fullMsg = `واریز ${formatToman(res.amount)} تومان از طرف ${res.customerName} تأیید و از حساب او کسر شد`;
+    const fitsTitle = fullMsg.length <= SCHEMA_LIMITS.ALERT_TITLE_MAX;
+    const actionTitle = fitsTitle
+      ? fullMsg
+      : `تأیید واریز ${formatToman(res.amount)} تومان — ${res.customerName}`.slice(
+          0,
+          SCHEMA_LIMITS.ALERT_TITLE_MAX,
+        );
+    const details = [
+      !fitsTitle ? fullMsg : '',
+      balanceSummary,
+      params.callerPhone ? `تماس اولیا: ${params.callerPhone}` : '',
+      params.note.trim(),
+    ]
+      .filter(Boolean)
+      .join(' | ')
+      .slice(0, SCHEMA_LIMITS.ALERT_DETAILS_MAX);
+
+    const createdAlert = await recordActivityAlert({
+      stationNumber: 0,
+      category: 'credit',
+      actionTitle,
+      details,
+    });
+    setLiveToastAlerts((prev) =>
+      [createdAlert, ...prev.filter((item) => item.id !== createdAlert.id)].slice(0, 4),
+    );
+    return res;
+  };
+
+  const handleAddExpense = async (params: {
+    title: string;
+    category: ExpenseCategory;
+    amount: number;
+    paymentMethod: PaymentMethod;
+    note: string;
+  }) => {
+    const nowEpoch = Date.now();
+    const stamp = getJalaliStamp(new Date(nowEpoch));
+    const expenseId = `exp_${nowEpoch}_${Math.random().toString(36).slice(2, 7)}`;
+    const record: ExpenseRecord = {
+      id: expenseId,
+      title: params.title.trim().slice(0, SCHEMA_LIMITS.EXPENSE_TITLE_MAX),
+      category: params.category,
+      amount: Math.max(1, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(params.amount))),
+      paymentMethod: params.paymentMethod,
+      jalaliDate: stamp.jalaliDate,
+      jalaliMonth: stamp.jalaliMonth,
+      jalaliTime: stamp.jalaliTime,
+      note: params.note.trim().slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+      createdAtMs: nowEpoch,
+    };
+    setExpenses((prev) => [record, ...prev]);
+    if (activeWorkspaceId) {
+      const path = `workspaces/${activeWorkspaceId}/expenses/${expenseId}`;
+      try {
+        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'expenses', expenseId), {
+          ownerId: activeWorkspaceId,
+          title: record.title,
+          category: record.category,
+          amount: record.amount,
+          paymentMethod: record.paymentMethod,
+          jalaliDate: record.jalaliDate,
+          jalaliMonth: record.jalaliMonth,
+          jalaliTime: record.jalaliTime,
+          note: record.note,
+          createdAtMs: record.createdAtMs,
+          createdAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, path);
+      }
+    }
+    void recordActivityAlert({
+      stationNumber: 0,
+      category: 'expense',
+      actionTitle: 'ثبت هزینه روزانه',
+      details: `${record.title} — ${formatToman(record.amount)} تومان (${getPaymentMethodLabel(record.paymentMethod)})`,
+    });
+  };
+
+  const handleDeleteExpense = async (expenseId: string) => {
+    setExpenses((prev) => prev.filter((e) => e.id !== expenseId));
+    if (!activeWorkspaceId) return;
+    const path = `workspaces/${activeWorkspaceId}/expenses/${expenseId}`;
+    try {
+      await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'expenses', expenseId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleAddShiftClosing = async (
+    params: Omit<ShiftClosingRecord, 'id' | 'jalaliDate' | 'jalaliTime' | 'createdAtMs'>,
+  ) => {
+    const nowEpoch = Date.now();
+    const stamp = getJalaliStamp(new Date(nowEpoch));
+    const shiftId = `sh_${nowEpoch}_${Math.random().toString(36).slice(2, 7)}`;
+    const clampSigned = (v: number) =>
+      Math.max(-SCHEMA_LIMITS.MAX_AMOUNT, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(v)));
+    const clampPos = (v: number) =>
+      Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(v)));
+    const record: ShiftClosingRecord = {
+      id: shiftId,
+      operatorName: params.operatorName.trim().slice(0, SCHEMA_LIMITS.OPERATOR_NAME_MAX),
+      shiftLabel: params.shiftLabel.trim().slice(0, SCHEMA_LIMITS.SHIFT_LABEL_MAX),
+      openingCash: clampPos(params.openingCash),
+      cashIncome: clampPos(params.cashIncome),
+      posIncome: clampPos(params.posIncome),
+      cardToCardIncome: clampPos(params.cardToCardIncome),
+      totalIncome: clampPos(params.totalIncome),
+      cashExpenses: clampPos(params.cashExpenses),
+      totalExpenses: clampPos(params.totalExpenses),
+      expectedCashInDrawer: clampSigned(params.expectedCashInDrawer),
+      countedCash: clampPos(params.countedCash),
+      cashDifference: clampSigned(params.cashDifference),
+      netProfit: clampSigned(params.netProfit),
+      transactionsCount: Math.max(0, Math.min(100000, Math.round(params.transactionsCount))),
+      note: params.note.trim().slice(0, SCHEMA_LIMITS.ALERT_DETAILS_MAX),
+      jalaliDate: stamp.jalaliDate,
+      jalaliTime: stamp.jalaliTime,
+      createdAtMs: nowEpoch,
+    };
+    setShiftClosings((prev) => [record, ...prev]);
+    if (activeWorkspaceId) {
+      const path = `workspaces/${activeWorkspaceId}/shiftClosings/${shiftId}`;
+      try {
+        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'shiftClosings', shiftId), {
+          ownerId: activeWorkspaceId,
+          operatorName: record.operatorName,
+          shiftLabel: record.shiftLabel,
+          openingCash: record.openingCash,
+          cashIncome: record.cashIncome,
+          posIncome: record.posIncome,
+          cardToCardIncome: record.cardToCardIncome,
+          totalIncome: record.totalIncome,
+          cashExpenses: record.cashExpenses,
+          totalExpenses: record.totalExpenses,
+          expectedCashInDrawer: record.expectedCashInDrawer,
+          countedCash: record.countedCash,
+          cashDifference: record.cashDifference,
+          netProfit: record.netProfit,
+          transactionsCount: record.transactionsCount,
+          note: record.note,
+          jalaliDate: record.jalaliDate,
+          jalaliTime: record.jalaliTime,
+          createdAtMs: record.createdAtMs,
+          createdAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, path);
+      }
+    }
+    void recordActivityAlert({
+      stationNumber: 0,
+      category: 'shift',
+      actionTitle: `بستن صندوق (${record.shiftLabel})`,
+      details: `اپراتور: ${record.operatorName} | شمارش‌شده: ${formatToman(record.countedCash)} ت`,
+    });
+  };
+
+  const handleDeleteShiftClosing = async (shiftId: string) => {
+    setShiftClosings((prev) => prev.filter((s) => s.id !== shiftId));
+    if (!activeWorkspaceId) return;
+    const path = `workspaces/${activeWorkspaceId}/shiftClosings/${shiftId}`;
+    try {
+      await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'shiftClosings', shiftId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleCreateTournament = async (params: {
+    title: string;
+    size: 4 | 8;
+    entryFee: number;
+    prizeNote: string;
+    players: string[];
+  }): Promise<string> => {
+    const nowEpoch = Date.now();
+    const stamp = getJalaliStamp(new Date(nowEpoch));
+    const tournamentId = `trn_${nowEpoch}_${Math.random().toString(36).slice(2, 7)}`;
+    const cleanPlayers = Array.from({ length: params.size }, (_, i) => {
+      const p = String(params.players[i] || '')
+        .trim()
+        .slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX);
+      return p || `بازیکن ${i + 1}`;
+    });
+    const matches = buildTournamentBracket(params.size, cleanPlayers);
+    const record: TournamentRecord = {
+      id: tournamentId,
+      title: params.title.trim().slice(0, SCHEMA_LIMITS.TOURNAMENT_TITLE_MAX),
+      size: params.size,
+      entryFee: Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(params.entryFee))),
+      prizeNote: params.prizeNote.trim().slice(0, SCHEMA_LIMITS.TOURNAMENT_PRIZE_MAX),
+      status: 'active',
+      champion: '',
+      players: cleanPlayers,
+      matches,
+      jalaliDate: stamp.jalaliDate,
+      createdAtMs: nowEpoch,
+    };
+    setTournaments((prev) => [record, ...prev]);
+    if (activeWorkspaceId) {
+      const path = `workspaces/${activeWorkspaceId}/tournaments/${tournamentId}`;
+      try {
+        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'tournaments', tournamentId), {
+          ownerId: activeWorkspaceId,
+          title: record.title,
+          size: record.size,
+          entryFee: record.entryFee,
+          prizeNote: record.prizeNote,
+          status: record.status,
+          champion: record.champion,
+          players: record.players,
+          matches: record.matches,
+          jalaliDate: record.jalaliDate,
+          createdAtMs: record.createdAtMs,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, path);
+      }
+    }
+    void recordActivityAlert({
+      stationNumber: 0,
+      category: 'tournament',
+      actionTitle: 'ایجاد تورنمنت جدید',
+      details: `${record.title} (${record.size} نفره)`,
+    });
+    return tournamentId;
+  };
+
+  const handleUpdateTournament = async (
+    tournamentId: string,
+    patch: {
+      matches: TournamentMatch[];
+      status: TournamentStatus;
+      champion: string;
+      prizeNote: string;
+    },
+  ) => {
+    const cleanMatches: TournamentMatch[] = patch.matches.map((m) => ({
+      id: String(m.id).slice(0, 24),
+      round: m.round === 2 || m.round === 3 ? m.round : 1,
+      slot: Math.max(0, Math.min(3, Math.floor(Number(m.slot) || 0))),
+      playerA: String(m.playerA || '').slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+      playerB: String(m.playerB || '').slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+      scoreA: Math.max(-1, Math.min(99, Math.floor(Number(m.scoreA)))),
+      scoreB: Math.max(-1, Math.min(99, Math.floor(Number(m.scoreB)))),
+      winner: String(m.winner || '').slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+    }));
+    const cleanStatus: TournamentStatus =
+      patch.status === 'finished' ? 'finished' : 'active';
+    const cleanChampion = String(patch.champion || '').slice(
+      0,
+      SCHEMA_LIMITS.CUSTOMER_NAME_MAX,
+    );
+    const cleanPrizeNote = String(patch.prizeNote || '').slice(
+      0,
+      SCHEMA_LIMITS.TOURNAMENT_PRIZE_MAX,
+    );
+
+    setTournaments((prev) =>
+      prev.map((t) =>
+        t.id === tournamentId
+          ? {
+              ...t,
+              matches: cleanMatches,
+              status: cleanStatus,
+              champion: cleanChampion,
+              prizeNote: cleanPrizeNote,
+            }
+          : t,
+      ),
+    );
+    if (!activeWorkspaceId) return;
+    const path = `workspaces/${activeWorkspaceId}/tournaments/${tournamentId}`;
+    try {
+      await updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'tournaments', tournamentId), {
+        matches: cleanMatches,
+        status: cleanStatus,
+        champion: cleanChampion,
+        prizeNote: cleanPrizeNote,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleDeleteTournament = async (tournamentId: string) => {
+    setTournaments((prev) => prev.filter((t) => t.id !== tournamentId));
+    if (!activeWorkspaceId) return;
+    const path = `workspaces/${activeWorkspaceId}/tournaments/${tournamentId}`;
+    try {
+      await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'tournaments', tournamentId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleExportJsonBackup = () => {
+    const filename = exportFullBackupJson({
+      settings,
+      stations,
+      transactions,
+      debtors,
+      alerts,
+      buffetCart,
+      buffetPriceOverrides,
+      coffeeOrders,
+      waitlist,
+      customers,
+      expenses,
+      shiftClosings,
+      tournaments,
+      creditLedger,
+      customBgImage,
+    });
+    const now = new Date();
+    const stamp = getJalaliStamp(now);
+    const record: LastBackupRecord = {
+      timestampMs: now.getTime(),
+      jalaliDate: stamp.jalaliDate,
+      jalaliTime: stamp.jalaliTime,
+    };
+    setLastBackupAt(record);
+    safeSetLocalStorage(LOCAL_KEYS.LAST_BACKUP_AT, JSON.stringify(record));
+    return filename;
+  };
+
+  const handleRestoreJsonBackup = async (restored: PersistedAppData) => {
+    const prevPriceKeys = Object.keys(buffetPriceOverridesRef.current);
+    const skipExistingIds = {
+      transactions: new Set(transactions.map((t) => t.id)),
+      debtors: new Set(debtors.map((d) => d.id)),
+      coffeeOrders: new Set(coffeeOrders.map((c) => c.id)),
+      waitlist: new Set(waitlist.map((w) => w.id)),
+      customers: new Set(customersRef.current.map((c) => c.id)),
+      expenses: new Set(expenses.map((e) => e.id)),
+      shiftClosings: new Set(shiftClosings.map((s) => s.id)),
+      tournaments: new Set(tournaments.map((t) => t.id)),
+      creditLedger: new Set(creditLedgerRef.current.map((l) => l.id)),
+    };
+
+    setSettings(restored.settings);
+    setStations(restored.stations);
+    setTransactions(restored.transactions);
+    setDebtors(restored.debtors);
+    setAlerts(restored.alerts);
+    setBuffetCart(restored.buffetCart);
+    setBuffetPriceOverrides(restored.buffetPriceOverrides);
+    setCoffeeOrders(restored.coffeeOrders);
+    setWaitlist(restored.waitlist ?? []);
+    setCustomers(restored.customers ?? []);
+    setExpenses(restored.expenses ?? []);
+    setShiftClosings(restored.shiftClosings ?? []);
+    setTournaments(restored.tournaments ?? []);
+    setCreditLedger(restored.creditLedger ?? []);
+    setCustomBgImage(restored.customBgImage);
+
+    await persistAllDomainsDual(restored);
+
+    if (activeWorkspaceId) {
+      try {
+        await setDoc(
+          doc(db, 'workspaces', activeWorkspaceId, 'config', 'settings'),
+          buildFirestoreSettingsPayload(activeWorkspaceId, restored.settings),
+        );
+        for (const st of restored.stations) {
+          await setDoc(
+            doc(
+              db,
+              'workspaces',
+              activeWorkspaceId,
+              'stations',
+              String(st.stationNumber),
+            ),
+            {
+              ownerId: activeWorkspaceId,
+              stationNumber: st.stationNumber,
+              status: st.status,
+              mode: st.mode,
+              controllers: st.controllers,
+              startTimeMs: st.startTimeMs,
+              targetEndTimeMs: st.targetEndTimeMs,
+              durationMinutes: st.durationMinutes,
+              isPaused: st.isPaused,
+              pausedAtMs: st.pausedAtMs,
+              accumulatedPausedMs: st.accumulatedPausedMs,
+              alarmSound: st.alarmSound,
+              customerName: st.customerName.slice(
+                0,
+                SCHEMA_LIMITS.CUSTOMER_NAME_MAX,
+              ),
+              roundingMode: isValidRoundingMode(st.roundingMode)
+                ? st.roundingMode
+                : 'none',
+              buffetAmount: Math.max(0, Number(st.buffetAmount) || 0),
+              buffetSummary: String(st.buffetSummary || '').slice(
+                0,
+                SCHEMA_LIMITS.BUFFET_SUMMARY_MAX,
+              ),
+              extraRounds: Math.max(0, Math.min(999, Math.floor(Number(st.extraRounds) || 0))),
+              coPlayer: serializeCoPlayerPayload(st.coPlayer),
+              updatedAt: serverTimestamp(),
+            },
+          );
+        }
+        await syncWorkspaceCollectionsToCloud({
+          db,
+          workspaceId: activeWorkspaceId,
+          transactions: restored.transactions,
+          debtors: restored.debtors,
+          coffeeOrders: restored.coffeeOrders,
+          waitlist: restored.waitlist ?? [],
+          customers: restored.customers ?? [],
+          expenses: restored.expenses ?? [],
+          shiftClosings: restored.shiftClosings ?? [],
+          tournaments: restored.tournaments ?? [],
+          creditLedger: restored.creditLedger ?? [],
+          buffetPriceOverrides: restored.buffetPriceOverrides ?? {},
+          previousBuffetPriceKeys: prevPriceKeys,
+          skipExistingIds,
+        });
+      } catch {
+        // Ignore cloud sync errors during offline local restore
+      }
+    }
+
+    if (settingsRef.current.soundEnabled) playActionChime('checkout');
+    void recordActivityAlert({
+      stationNumber: 0,
+      category: 'settings',
+      actionTitle: 'بازیابی فایل پشتیبان (JSON)',
+      details: `تعداد ${restored.transactions.length} تراکنش و ${restored.debtors.length} بدهکار بازیابی شد`,
+    });
+  };
+
+  const handleDeleteAlert = async (alertId: string) => {
+    setAlerts((prev) => prev.filter((a) => a.id !== alertId));
+    if (!activeWorkspaceId) return;
+    const path = `workspaces/${activeWorkspaceId}/alerts/${alertId}`;
+    try {
+      await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'alerts', alertId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleClearAllAlerts = async () => {
+    const toDelete = [...alerts];
+    setAlerts([]);
+    setUnreadAlertsCount(0);
+    setLiveToastAlerts([]);
+    if (!activeWorkspaceId) return;
+    for (const item of toDelete) {
+      const path = `workspaces/${activeWorkspaceId}/alerts/${item.id}`;
+      try {
+        await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'alerts', item.id));
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, path);
+      }
+    }
+  };
+
+  const handleMarkAlertsRead = useCallback(() => {
+    setUnreadAlertsCount(0);
+  }, []);
+
+  const handleChangeDeviceLabel = (label: string) => {
+    const clean = label.trim().slice(0, SCHEMA_LIMITS.DEVICE_LABEL_MAX);
+    if (!clean) return;
+    localStorage.setItem(LOCAL_KEYS.DEVICE_LABEL, clean);
+    setLocalDeviceLabel(clean);
+  };
+
+  const handleLinkShopId = (shopId: string) => {
+    const clean = shopId.trim();
+    if (clean) {
+      localStorage.setItem(LOCAL_KEYS.LINKED_SHOP, clean);
+    } else {
+      localStorage.removeItem(LOCAL_KEYS.LINKED_SHOP);
+    }
+    setLinkedShopId(clean);
+  };
+
+  // --- Buffet & Coffee Bar Handlers ---
+  const buffetCatalog = useMemo(
+    () => getMenuCatalogWithPrices(buffetPriceOverrides),
+    [buffetPriceOverrides],
+  );
+
+  const buffetCartItems = useMemo(() => {
+    return buffetCatalog
+      .map((item) => ({
+        item,
+        price: item.price,
+        quantity: buffetCart[item.id] || 0,
+      }))
+      .filter((entry) => entry.quantity > 0);
+  }, [buffetCatalog, buffetCart]);
+
+  const buffetCartTotalCount = useMemo(
+    () => buffetCartItems.reduce((sum, entry) => sum + entry.quantity, 0),
+    [buffetCartItems],
+  );
+
+  const activeCoffeeQueueCount = useMemo(
+    () => coffeeOrders.filter((o) => o.status !== 'delivered').length,
+    [coffeeOrders],
+  );
+
+  const handleUpdateCartQty = (itemId: string, delta: number) => {
+    setBuffetCart((prev) => {
+      const nextVal = Math.max(0, (prev[itemId] || 0) + delta);
+      if (nextVal === 0) {
+        const clone = { ...prev };
+        delete clone[itemId];
+        return clone;
+      }
+      return { ...prev, [itemId]: nextVal };
+    });
+  };
+
+  const handleClearBuffetCart = () => {
+    setBuffetCart({});
+  };
+
+  const handleUpdateBuffetPrice = (itemId: string, price: number) => {
+    const clean = Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(price)));
+    setBuffetPriceOverrides((prev) => ({ ...prev, [itemId]: clean }));
+    if (activeWorkspaceId && isValidFirestoreDocId(itemId)) {
+      const path = `workspaces/${activeWorkspaceId}/buffetPrices/${itemId}`;
+      void setDoc(doc(db, 'workspaces', activeWorkspaceId, 'buffetPrices', itemId), {
+        ownerId: activeWorkspaceId,
+        price: clean,
+        updatedAt: serverTimestamp(),
+      }).catch((err) => handleFirestoreError(err, OperationType.WRITE, path));
+    }
+  };
+
+  const handleResetBuffetPrices = () => {
+    const prevKeys = Object.keys(buffetPriceOverridesRef.current);
+    setBuffetPriceOverrides({});
+    if (activeWorkspaceId && prevKeys.length > 0) {
+      const batch = writeBatch(db);
+      for (const itemId of prevKeys) {
+        if (isValidFirestoreDocId(itemId)) {
+          batch.delete(doc(db, 'workspaces', activeWorkspaceId, 'buffetPrices', itemId));
+        }
+      }
+      const path = `workspaces/${activeWorkspaceId}/buffetPrices`;
+      void batch.commit().catch((err) =>
+        handleFirestoreError(err, OperationType.DELETE, path),
+      );
+    }
+  };
+
+  const createCoffeeOrderDoc = async (params: {
+    stationNumber: 0 | 1 | 2 | 3 | 4;
+    customerName: string;
+    itemsSummary: string;
+    totalAmount: number;
+    paymentStatus: CoffeeOrderPaymentStatus;
+    note: string;
+  }) => {
+    const now = new Date();
+    const nowEpoch = now.getTime();
+    const stamp = getJalaliStamp(now);
+    const orderId = `cof_${nowEpoch}_${Math.random().toString(36).slice(2, 7)}`;
+
+    const record: CoffeeOrderRecord = {
+      id: orderId,
+      stationNumber: params.stationNumber,
+      customerName: params.customerName.slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+      itemsSummary: params.itemsSummary.slice(0, SCHEMA_LIMITS.COFFEE_ITEMS_MAX),
+      totalAmount: Math.max(0, params.totalAmount),
+      status: 'queued',
+      paymentStatus: params.paymentStatus,
+      jalaliDate: stamp.jalaliDate,
+      jalaliTime: stamp.jalaliTime,
+      note: params.note.slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+      createdAtMs: nowEpoch,
+    };
+
+    if (!activeWorkspaceId) {
+      setCoffeeOrders((prev) => [record, ...prev].slice(0, 100));
+    } else {
+      const path = `workspaces/${activeWorkspaceId}/coffeeOrders/${orderId}`;
+      try {
+        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'coffeeOrders', orderId), {
+          ownerId: activeWorkspaceId,
+          stationNumber: record.stationNumber,
+          customerName: record.customerName,
+          itemsSummary: record.itemsSummary,
+          totalAmount: record.totalAmount,
+          status: record.status,
+          paymentStatus: record.paymentStatus,
+          jalaliDate: record.jalaliDate,
+          jalaliTime: record.jalaliTime,
+          note: record.note,
+          createdAtMs: record.createdAtMs,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.CREATE, path);
+      }
+    }
+
+    if (
+      params.paymentStatus === 'paid_cash' ||
+      params.paymentStatus === 'paid_pos' ||
+      params.paymentStatus === 'paid_card_to_card'
+    ) {
+      const resolvedMethod: PaymentMethod =
+        params.paymentStatus === 'paid_pos'
+          ? 'pos'
+          : params.paymentStatus === 'paid_card_to_card'
+            ? 'card_to_card'
+            : 'cash';
+      await createTransaction({
+        stationNumber: params.stationNumber,
+        type: 'coffee',
+        controllers: 2,
+        mode: 'coffee',
+        startTimeMs: nowEpoch,
+        endTimeMs: nowEpoch,
+        durationSeconds: 0,
+        amount: record.totalAmount,
+        paymentMethod: resolvedMethod,
+        posRef: '',
+        jalaliDate: stamp.jalaliDate,
+        jalaliMonth: stamp.jalaliMonth,
+        jalaliTime: stamp.jalaliTime,
+        note: `سفارش قهوه: ${record.itemsSummary}`.slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+      });
+    }
+  };
+
+  const handleAttachBuffetToStation = async (
+    stationNumber: 1 | 2 | 3 | 4,
+    alsoSendCoffeeToQueue: boolean,
+  ) => {
+    if (buffetCartItems.length === 0) return;
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st) return;
+
+    const cartTotal = buffetCartItems.reduce(
+      (sum, entry) => sum + entry.price * entry.quantity,
+      0,
+    );
+    const cartSummary = summarizeCartItems(buffetCartItems);
+    const mergedSummary = st.buffetSummary
+      ? `${st.buffetSummary} + ${cartSummary}`
+      : cartSummary;
+
+    await persistStation({
+      ...st,
+      buffetAmount: (st.buffetAmount ?? 0) + cartTotal,
+      buffetSummary: mergedSummary.slice(0, SCHEMA_LIMITS.BUFFET_SUMMARY_MAX),
+    });
+
+    const coffeeEntries = buffetCartItems.filter((e) => e.item.isCoffee);
+    if (alsoSendCoffeeToQueue && coffeeEntries.length > 0) {
+      const coffeeTotal = coffeeEntries.reduce(
+        (sum, entry) => sum + entry.price * entry.quantity,
+        0,
+      );
+      await createCoffeeOrderDoc({
+        stationNumber,
+        customerName: st.customerName || '',
+        itemsSummary: summarizeCartItems(coffeeEntries),
+        totalAmount: coffeeTotal,
+        paymentStatus: 'added_to_station',
+        note: `افزوده شده به فاکتور دستگاه ${stationNumber}`,
+      });
+    }
+
+    if (settings.soundEnabled) playActionChime('start');
+    void recordActivityAlert({
+      stationNumber,
+      category: 'buffet',
+      actionTitle: `افزودن بوفه به فاکتور دستگاه ${stationNumber}`,
+      details: `${cartSummary} (${formatToman(cartTotal)} تومان)`,
+    });
+    setBuffetCart({});
+  };
+
+  const handleDirectBuffetCheckout = async (
+    method: PaymentMethod,
+    posRef = '',
+  ) => {
+    if (buffetCartItems.length === 0) return;
+    const total = buffetCartItems.reduce(
+      (sum, entry) => sum + entry.price * entry.quantity,
+      0,
+    );
+    const summary = summarizeCartItems(buffetCartItems);
+    const now = new Date();
+    const stamp = getJalaliStamp(now);
+    const cleanedRef =
+      method === 'pos' || method === 'card_to_card'
+        ? toEnglishDigits(posRef).trim().slice(0, SCHEMA_LIMITS.POS_REF_MAX)
+        : '';
+
+    await createTransaction({
+      stationNumber: 0,
+      type: 'buffet',
+      controllers: 2,
+      mode: 'buffet',
+      startTimeMs: now.getTime(),
+      endTimeMs: now.getTime(),
+      durationSeconds: 0,
+      amount: total,
+      paymentMethod: method,
+      posRef: cleanedRef,
+      jalaliDate: stamp.jalaliDate,
+      jalaliMonth: stamp.jalaliMonth,
+      jalaliTime: stamp.jalaliTime,
+      note: `بوفه: ${summary}`.slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+    });
+
+    if (settings.soundEnabled) playActionChime('checkout');
+    void recordActivityAlert({
+      stationNumber: 0,
+      category: 'buffet',
+      actionTitle: `فروش بوفه (${getPaymentMethodLabel(method)})`,
+      details: `${summary} به مبلغ ${formatToman(total)} تومان تسویه شد`,
+    });
+    setBuffetCart({});
+  };
+
+  const handleCreateCoffeeOrderFromCart = async (params: {
+    stationNumber: 0 | 1 | 2 | 3 | 4;
+    paymentStatus: CoffeeOrderPaymentStatus;
+    customerName: string;
+  }) => {
+    const coffeeEntries = buffetCartItems.filter((e) => e.item.isCoffee);
+    if (coffeeEntries.length === 0) return;
+    const coffeeTotal = coffeeEntries.reduce(
+      (sum, entry) => sum + entry.price * entry.quantity,
+      0,
+    );
+    const coffeeSummary = summarizeCartItems(coffeeEntries);
+
+    await createCoffeeOrderDoc({
+      stationNumber: params.stationNumber,
+      customerName: params.customerName,
+      itemsSummary: coffeeSummary,
+      totalAmount: coffeeTotal,
+      paymentStatus: params.paymentStatus,
+      note: 'ثبت مستقیم از سبد به بار قهوه',
+    });
+
+    if (settings.soundEnabled) playActionChime('start');
+    void recordActivityAlert({
+      stationNumber: params.stationNumber,
+      category: 'coffee',
+      actionTitle: 'ثبت سفارش جداگانه قهوه',
+      details: `${coffeeSummary} (${formatToman(coffeeTotal)} تومان)`,
+    });
+
+    setBuffetCart((prev) => {
+      const next = { ...prev };
+      coffeeEntries.forEach((entry) => {
+        delete next[entry.item.id];
+      });
+      return next;
+    });
+  };
+
+  const handleQuickStandaloneCoffee = async (params: {
+    item: BuffetMenuItem;
+    price: number;
+    stationNumber: 0 | 1 | 2 | 3 | 4;
+    paymentStatus: CoffeeOrderPaymentStatus;
+    customerName: string;
+  }) => {
+    await createCoffeeOrderDoc({
+      stationNumber: params.stationNumber,
+      customerName: params.customerName,
+      itemsSummary: `1× ${params.item.name}`,
+      totalAmount: params.price,
+      paymentStatus: params.paymentStatus,
+      note: 'سفارش تک‌نفره بار قهوه',
+    });
+
+    if (settings.soundEnabled) playActionChime('start');
+    void recordActivityAlert({
+      stationNumber: params.stationNumber,
+      category: 'coffee',
+      actionTitle: `سفارش قهوه: ${params.item.name}`,
+      details: `${formatToman(params.price)} تومان${
+        params.stationNumber > 0 ? ` — دستگاه ${params.stationNumber}` : ' — حضوری'
+      }`,
+    });
+  };
+
+  const handleAdvanceCoffeeStatus = async (
+    orderId: string,
+    nextStatus: CoffeeOrderStatus,
+  ) => {
+    if (!activeWorkspaceId) {
+      setCoffeeOrders((prev) =>
+        prev.map((o) => (o.id === orderId ? { ...o, status: nextStatus } : o)),
+      );
+      return;
+    }
+    const path = `workspaces/${activeWorkspaceId}/coffeeOrders/${orderId}`;
+    try {
+      await updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'coffeeOrders', orderId), {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, path);
+    }
+  };
+
+  const handleSettleCoffeeOrder = async (
+    order: CoffeeOrderRecord,
+    method: PaymentMethod,
+  ) => {
+    const paymentStatus: CoffeeOrderPaymentStatus =
+      method === 'pos'
+        ? 'paid_pos'
+        : method === 'card_to_card'
+          ? 'paid_card_to_card'
+          : 'paid_cash';
+    const now = new Date();
+    const stamp = getJalaliStamp(now);
+
+    if (!activeWorkspaceId) {
+      setCoffeeOrders((prev) =>
+        prev.map((o) => (o.id === order.id ? { ...o, paymentStatus } : o)),
+      );
+    } else {
+      const path = `workspaces/${activeWorkspaceId}/coffeeOrders/${order.id}`;
+      try {
+        await updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'coffeeOrders', order.id), {
+          paymentStatus,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      }
+    }
+
+    await createTransaction({
+      stationNumber: order.stationNumber,
+      type: 'coffee',
+      controllers: 2,
+      mode: 'coffee',
+      startTimeMs: order.createdAtMs || now.getTime(),
+      endTimeMs: now.getTime(),
+      durationSeconds: 0,
+      amount: order.totalAmount,
+      paymentMethod: method,
+      posRef: '',
+      jalaliDate: stamp.jalaliDate,
+      jalaliMonth: stamp.jalaliMonth,
+      jalaliTime: stamp.jalaliTime,
+      note: `تسویه قهوه: ${order.itemsSummary}`.slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+    });
+
+    if (settings.soundEnabled) playActionChime('checkout');
+  };
+
+  const handleDeleteCoffeeOrder = async (orderId: string) => {
+    if (!activeWorkspaceId) {
+      setCoffeeOrders((prev) => prev.filter((o) => o.id !== orderId));
+      return;
+    }
+    const path = `workspaces/${activeWorkspaceId}/coffeeOrders/${orderId}`;
+    try {
+      await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'coffeeOrders', orderId));
+    } catch (err) {
+      handleFirestoreError(err, OperationType.DELETE, path);
+    }
+  };
+
+  const handleClearStationBuffet = async (stationNumber: 1 | 2 | 3 | 4) => {
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st) return;
+    await persistStation({
+      ...st,
+      buffetAmount: 0,
+      buffetSummary: '',
+    });
+  };
+
+  const handleOpenBuffetForStation = (stationNumber: 1 | 2 | 3 | 4) => {
+    setSelectedBuffetStation(stationNumber);
+    setBuffetModalStationNumber(stationNumber);
+  };
+
+  const handleAttachSelectedBuffetItems = async (
+    stationNumber: 1 | 2 | 3 | 4,
+    selectedItems: { item: BuffetMenuItem; price: number; quantity: number }[],
+    alsoSendCoffeeToQueue: boolean,
+  ) => {
+    if (selectedItems.length === 0) return;
+    const st = stations.find((s) => s.stationNumber === stationNumber);
+    if (!st) return;
+
+    const cartTotal = selectedItems.reduce(
+      (sum, entry) => sum + entry.price * entry.quantity,
+      0,
+    );
+    const cartSummary = summarizeCartItems(selectedItems);
+    const mergedSummary = st.buffetSummary
+      ? `${st.buffetSummary} + ${cartSummary}`
+      : cartSummary;
+
+    await persistStation({
+      ...st,
+      buffetAmount: (st.buffetAmount ?? 0) + cartTotal,
+      buffetSummary: mergedSummary.slice(0, SCHEMA_LIMITS.BUFFET_SUMMARY_MAX),
+    });
+
+    const coffeeEntries = selectedItems.filter((e) => e.item.isCoffee);
+    if (alsoSendCoffeeToQueue && coffeeEntries.length > 0) {
+      const coffeeTotal = coffeeEntries.reduce(
+        (sum, entry) => sum + entry.price * entry.quantity,
+        0,
+      );
+      await createCoffeeOrderDoc({
+        stationNumber,
+        customerName: st.customerName || '',
+        itemsSummary: summarizeCartItems(coffeeEntries),
+        totalAmount: coffeeTotal,
+        paymentStatus: 'added_to_station',
+        note: `افزوده شده به فاکتور دستگاه ${stationNumber}`,
+      });
+    }
+
+    if (settings.soundEnabled) playActionChime('start');
+    void recordActivityAlert({
+      stationNumber,
+      category: 'buffet',
+      actionTitle: `افزودن بوفه به دستگاه ${stationNumber}`,
+      details: `${cartSummary} (${formatToman(cartTotal)} تومان)`,
+    });
+  };
+
+  const todayStamp = getJalaliStamp(new Date(nowMs));
+  const todayStats = useMemo(() => {
+    const list = transactions.filter((t) => t.jalaliDate === todayStamp.jalaliDate);
+    let total = 0;
+    let consoleRevenue = 0;
+    let buffetAndCoffee = 0;
+    let debtRevenue = 0;
+    let cashTotal = 0;
+    let posTotal = 0;
+    let cardToCardTotal = 0;
+    const consoleTotals: Record<1 | 2 | 3 | 4, number> = {
+      1: 0,
+      2: 0,
+      3: 0,
+      4: 0,
+    };
+
+    list.forEach((t) => {
+      total += t.amount;
+      const method = normalizePaymentMethod(t.paymentMethod);
+      if (method === 'pos') posTotal += t.amount;
+      else if (method === 'card_to_card') cardToCardTotal += t.amount;
+      else cashTotal += t.amount;
+
+      if (t.stationNumber >= 1 && t.stationNumber <= 4) {
+        const sNum = t.stationNumber as 1 | 2 | 3 | 4;
+        consoleTotals[sNum] += t.amount;
+      }
+
+      if (t.type === 'buffet' || t.type === 'coffee') {
+        buffetAndCoffee += t.amount;
+      } else if (t.type === 'debt_payment') {
+        debtRevenue += t.amount;
+      } else {
+        consoleRevenue += t.amount;
+      }
+    });
+
+    const recentEntries = [...list]
+      .sort((a, b) => (b.endTimeMs || 0) - (a.endTimeMs || 0))
+      .slice(0, 6)
+      .map((t) => ({
+        id: t.id,
+        time: t.jalaliTime,
+        label:
+          t.type === 'coffee'
+            ? t.note || 'سفارش کافی‌شاپ'
+            : t.type === 'buffet'
+              ? t.stationNumber > 0
+                ? `بوفه (دستگاه ${t.stationNumber})`
+                : t.note || 'فروش بوفه'
+              : t.type === 'debt_payment'
+                ? t.note || 'تسویه بدهی'
+                : `بازی دستگاه ${t.stationNumber}${t.note ? ` — ${t.note}` : ''}`,
+        amount: t.amount,
+        paymentMethod: normalizePaymentMethod(t.paymentMethod),
+        posRef: t.posRef || '',
+      }));
+
+    return {
+      total,
+      consoleRevenue,
+      buffetAndCoffee,
+      debtRevenue,
+      cashTotal,
+      posTotal,
+      cardToCardTotal,
+      consoleTotals,
+      txCount: list.length,
+      recentEntries,
+    };
+  }, [transactions, todayStamp.jalaliDate]);
+
+  const isDark = settings.colorMode !== 'light';
+  const accent = settings.themeColor || '#10b981';
+  const accentFg = getContrastTextColor(accent);
+  const surface = SURFACE_THEMES[settings.surfaceTheme] ?? SURFACE_THEMES.slate;
+  const effectiveBrandColor =
+    !isDark && (settings.brandColor || '#ffffff').toLowerCase() === '#ffffff'
+      ? '#0f172a'
+      : settings.brandColor || '#ffffff';
+  const brandFontClass =
+    BRAND_FONT_OPTIONS.find((f) => f.id === settings.brandFont)?.className ||
+    'font-brand-orbitron';
+  const brandSizeClass =
+    BRAND_SIZE_OPTIONS.find((s) => s.id === settings.brandSize)?.className ||
+    'text-3xl sm:text-5xl';
+
+  return (
+    <MotionConfig reducedMotion={liteMode ? 'always' : 'user'}>
+    <div className="min-h-dvh w-full max-w-full overflow-x-clip flex flex-col text-slate-900 dark:text-slate-100 transition-colors duration-200">
+      <ArenaBackdrop
+        surfaceTheme={settings.surfaceTheme}
+        backgroundId={settings.backgroundId}
+        bgColor={settings.bgColor}
+        customBgImage={customBgImage}
+        colorMode={settings.colorMode}
+        liteMode={liteMode}
+      />
+
+      {/* Clean Glass Header: Custom App Icon + Customizable Brand Title + Settings & Auth */}
+      <header
+        className="sticky top-0 z-30 backdrop-blur-[10px] border-b border-white/30 dark:border-white/15 w-full max-w-full overflow-x-clip transition-colors duration-200 shadow-sm"
+        style={{ backgroundColor: isDark ? surface.headerBg : surface.lightHeaderBg }}
+      >
+        <div className="max-w-[1440px] w-full mx-auto px-2.5 sm:px-6 py-2 sm:py-2.5 flex items-center justify-between gap-2 sm:gap-4 min-w-0">
+          {/* App Emblem Icon + Customizable mrfifa Shop Title */}
+          <button
+            type="button"
+            onClick={() => setActiveView('main')}
+            className="group flex items-center gap-2 sm:gap-3.5 min-w-0 max-w-full overflow-hidden shrink cursor-pointer text-right"
+          >
+            <div className="w-9 h-9 sm:w-12 sm:h-12 rounded-xl overflow-hidden border border-slate-300/80 dark:border-white/20 bg-slate-900/10 dark:bg-black/60 shrink-0 shadow-md">
+              <img
+                src={SHOP_ICON_PATH}
+                alt="آیکون گیم نت mrfifa"
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-200"
+              />
+            </div>
+            <span
+              className={`${brandFontClass} ${brandSizeClass} font-black tracking-[0.06em] sm:tracking-[0.08em] uppercase leading-none transition-all truncate`}
+              style={{
+                color: effectiveBrandColor,
+                textShadow: `0 0 18px ${hexToRgba(effectiveBrandColor, isDark ? 0.4 : 0.16)}`,
+              }}
+            >
+              mrfifa
+            </span>
+          </button>
+
+          {/* Desktop Navigation Tabs + Settings, PWA Install & Auth Controls */}
+          <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <div className="hidden md:inline-flex items-center gap-1 p-1 rounded-xl bg-slate-200/70 dark:bg-white/5 border border-slate-300/80 dark:border-white/15">
+              <button
+                type="button"
+                onClick={() => setActiveView('main')}
+                style={
+                  activeView === 'main'
+                    ? { backgroundColor: accent, color: accentFg }
+                    : undefined
+                }
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  activeView === 'main'
+                    ? 'shadow-sm'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10'
+                }`}
+              >
+                <Gamepad2 className="w-3.5 h-3.5" />
+                <span>دستگاه‌ها</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveView('buffet')}
+                style={
+                  activeView === 'buffet'
+                    ? { backgroundColor: accent, color: accentFg }
+                    : undefined
+                }
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  activeView === 'buffet'
+                    ? 'shadow-sm'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10'
+                }`}
+              >
+                <Coffee className="w-3.5 h-3.5" />
+                <span>بوفه و کافه</span>
+                {buffetCartTotalCount + activeCoffeeQueueCount > 0 ? (
+                  <span
+                    className={`font-digits px-1.5 py-0.5 rounded text-[10px] leading-none font-black ${
+                      activeView === 'buffet'
+                        ? 'bg-black/25 text-white'
+                        : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    {buffetCartTotalCount + activeCoffeeQueueCount}
+                  </span>
+                ) : null}
+              </button>
+            </div>
+
+            <PWAInstallButton
+              accent={accent}
+              liteMode={liteMode}
+              onToggleLiteMode={toggleLiteMode}
+            />
+            <button
+              type="button"
+              onClick={() => {
+                if (activeView === 'settings') {
+                  setActiveView('main');
+                } else {
+                  requestOpenSettings(unreadAlertsCount > 0 ? 'alerts' : 'general');
+                }
+              }}
+              style={
+                activeView === 'settings'
+                  ? { backgroundColor: accent, color: accentFg }
+                  : undefined
+              }
+              className={`inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-semibold transition-all active:scale-95 whitespace-nowrap shrink-0 cursor-pointer ${
+                activeView === 'settings'
+                  ? 'shadow-sm'
+                  : 'bg-slate-200/75 dark:bg-white/5 hover:bg-slate-300/80 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/15 text-slate-800 dark:text-slate-100'
+              }`}
+            >
+              {activeView === 'settings' ? (
+                <>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                  <span className="sm:hidden">دستگاه‌ها</span>
+                  <span className="hidden sm:inline">صفحه دستگاه‌ها</span>
+                </>
+              ) : (
+                <>
+                  {unreadAlertsCount > 0 ? (
+                    <BellRing className="w-3.5 h-3.5 text-rose-500 dark:text-rose-400 animate-pulse" />
+                  ) : !managerUnlocked ? (
+                    <Lock className="w-3.5 h-3.5 text-amber-500 dark:text-amber-400" />
+                  ) : (
+                    <Settings className="w-3.5 h-3.5" style={{ color: accent }} />
+                  )}
+                  <span>تنظیمات</span>
+                  {unreadAlertsCount > 0 ? (
+                    <span className="font-digits px-1.5 py-0.5 rounded bg-rose-500 text-white text-[10px] leading-none">
+                      {unreadAlertsCount}
+                    </span>
+                  ) : null}
+                </>
+              )}
+            </button>
+
+            {user ? (
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={requestSignOut}
+                className="inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-xl bg-slate-200/75 dark:bg-white/5 hover:bg-slate-300/80 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/10 text-[11px] sm:text-xs font-medium text-slate-800 dark:text-slate-200 transition-all active:scale-95 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span className="sm:hidden">خروج</span>
+                <span className="hidden sm:inline">خروج از حساب</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={handleSignIn}
+                style={{ backgroundColor: accent, color: accentFg }}
+                className="inline-flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-xl text-[11px] sm:text-xs font-bold shadow-sm transition-all hover:brightness-110 active:scale-95 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span className="sm:hidden">ورود گوگل</span>
+                <span className="hidden sm:inline">ورود با گوگل</span>
+              </button>
+            )}
+          </div>
+        </div>
+      </header>
+
+      {/* Live Remote Tamper Alert Banner */}
+      {liveToastAlerts.length > 0 ? (
+        <div className="fixed top-4 sm:top-6 left-1/2 -translate-x-1/2 z-[60] w-[min(94vw,520px)] space-y-2 pointer-events-auto">
+          {liveToastAlerts.map((alertItem) => {
+            const isCreditToast = alertItem.category === 'credit';
+            return (
+              <div
+                key={alertItem.id}
+                className={`rounded-2xl border backdrop-blur-xl shadow-2xl px-4 py-3 text-right ${
+                  isCreditToast
+                    ? 'border-emerald-500/75 bg-white/95 dark:bg-[#061c11]/95'
+                    : 'border-rose-500/70 bg-white/95 dark:bg-[#1a0b12]/95'
+                }`}
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <div
+                      className={`w-9 h-9 rounded-lg border flex items-center justify-center shrink-0 font-digits font-black ${
+                        isCreditToast
+                          ? 'bg-emerald-500/20 border-emerald-500/45 text-emerald-600 dark:text-emerald-300'
+                          : 'bg-rose-500/20 border-rose-500/40 text-rose-600 dark:text-rose-300'
+                      }`}
+                    >
+                      {isCreditToast ? (
+                        <CheckCircle2 className="w-5 h-5" />
+                      ) : alertItem.stationNumber > 0 ? (
+                        alertItem.stationNumber
+                      ) : (
+                        <ShieldAlert className="w-4 h-4" />
+                      )}
+                    </div>
+                    <div className="min-w-0 space-y-0.5">
+                      <div
+                        className={`text-xs font-bold ${
+                          isCreditToast
+                            ? 'text-emerald-700 dark:text-emerald-300'
+                            : 'text-rose-600 dark:text-rose-200'
+                        }`}
+                      >
+                        {isCreditToast ? (
+                          'تأیید واریز حساب اعتباری'
+                        ) : (
+                          <>
+                            هشدار تغییر همین لحظه —{' '}
+                            {alertItem.stationNumber > 0 ? (
+                              <>
+                                دستگاه{' '}
+                                <span className="font-digits">
+                                  {alertItem.stationNumber}
+                                </span>
+                              </>
+                            ) : (
+                              'تنظیمات و مالی'
+                            )}
+                          </>
+                        )}
+                      </div>
+                      <div className="text-sm font-bold text-slate-900 dark:text-white font-digits">
+                        {alertItem.actionTitle}
+                      </div>
+                      {alertItem.details ? (
+                        <div className="text-xs text-slate-600 dark:text-slate-300 font-digits">
+                          {alertItem.details}
+                        </div>
+                      ) : null}
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 pt-0.5">
+                        از: <span className="text-slate-800 dark:text-slate-200">{alertItem.deviceLabel}</span>{' '}
+                        · <span className="font-digits">{alertItem.jalaliTime}</span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col items-end gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      aria-label="بستن اعلان"
+                      onClick={() =>
+                        setLiveToastAlerts((prev) =>
+                          prev.filter((item) => item.id !== alertItem.id),
+                        )
+                      }
+                      className="p-1 rounded-md bg-slate-200/70 dark:bg-white/5 hover:bg-slate-300 dark:hover:bg-white/15 text-slate-600 dark:text-slate-300 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isCreditToast) {
+                          setShowCreditModal(true);
+                        } else {
+                          requestOpenSettings('alerts');
+                        }
+                        setLiveToastAlerts((prev) =>
+                          prev.filter((item) => item.id !== alertItem.id),
+                        );
+                      }}
+                      className={`px-2 py-1 rounded border text-[10px] font-semibold cursor-pointer whitespace-nowrap ${
+                        isCreditToast
+                          ? 'bg-emerald-500/20 hover:bg-emerald-500/35 border-emerald-400/45 text-emerald-800 dark:text-emerald-100'
+                          : 'bg-rose-500/20 hover:bg-rose-500/35 border-rose-400/40 text-rose-700 dark:text-rose-100'
+                      }`}
+                    >
+                      {isCreditToast ? 'مشاهده حساب‌ها' : 'مشاهده جزئیات'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {/* Main Content */}
+      <main className="flex-1 max-w-[1440px] w-full min-w-0 overflow-x-clip mx-auto px-2.5 sm:px-6 py-3 sm:py-5 space-y-3 sm:space-y-5 pb-24">
+        {/* Mobile Quick View Tabs (Consoles vs Buffet & Cafe) */}
+        {activeView !== 'settings' ? (
+          <div
+            className="grid grid-cols-2 gap-2 md:hidden glass-card-surface border border-white/35 dark:border-white/20 rounded-2xl p-1.5"
+            style={{ backgroundColor: isDark ? surface.cardBg : surface.lightCardBg }}
+          >
+            <button
+              type="button"
+              onClick={() => setActiveView('main')}
+              style={
+                activeView === 'main'
+                  ? { backgroundColor: accent, color: accentFg }
+                  : undefined
+              }
+              className={`flex items-center justify-center gap-1.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeView === 'main'
+                  ? 'shadow-sm'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-white/10'
+              }`}
+            >
+              <Gamepad2 className="w-4 h-4" />
+              <span>دستگاه‌ها</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView('buffet')}
+              style={
+                activeView === 'buffet'
+                  ? { backgroundColor: accent, color: accentFg }
+                  : undefined
+              }
+              className={`flex items-center justify-center gap-1.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                activeView === 'buffet'
+                  ? 'shadow-sm'
+                  : 'text-slate-700 dark:text-slate-200 hover:bg-white/10'
+              }`}
+            >
+              <Coffee className="w-4 h-4" />
+              <span>بوفه و کافه</span>
+              {buffetCartTotalCount + activeCoffeeQueueCount > 0 ? (
+                <span
+                  className={`font-digits px-1.5 py-0.5 rounded text-[10px] leading-none font-black ${
+                    activeView === 'buffet'
+                      ? 'bg-black/25 text-white'
+                      : 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  {buffetCartTotalCount + activeCoffeeQueueCount}
+                </span>
+              ) : null}
+            </button>
+          </div>
+        ) : null}
+
+        <AnimatePresence mode="wait" initial={false}>
+          {activeView === 'main' ? (
+            <motion.div
+              key="view-main"
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+              className="space-y-3 sm:space-y-5"
+            >
+              {/* Live Hourly Rates, Jalali Clock, PC/Phone Sync & Quick Appearance Bar */}
+              <div
+                className="glass-card-surface border border-white/35 dark:border-white/20 rounded-2xl px-3 sm:px-4 py-2.5 sm:py-3 space-y-2.5 sm:space-y-3 w-full max-w-full min-w-0 overflow-hidden"
+                style={{ backgroundColor: isDark ? surface.cardBg : surface.lightCardBg }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 text-xs sm:text-sm min-w-0">
+                  {/* Hourly Rates */}
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 sm:gap-3.5 text-slate-800 dark:text-slate-200 min-w-0">
+                    <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300 font-semibold">
+                      <Gamepad2 className="w-4 h-4" style={{ color: accent }} />
+                      <span>تعرفه ساعتی:</span>
+                    </span>
+                    <span>
+                      <span className="font-digits font-black text-slate-950 dark:text-white">1</span> و{' '}
+                      <span className="font-digits font-black text-slate-950 dark:text-white">2</span> دسته:{' '}
+                      <span
+                        className="font-digits text-sm sm:text-base font-black"
+                        style={{ color: isDark ? '#34d399' : '#047857' }}
+                      >
+                        {formatToman(settings.rate2Controllers)}
+                      </span>
+                    </span>
+                    <span aria-hidden="true" className="text-slate-400 dark:text-slate-500">
+                      ·
+                    </span>
+                    <span>
+                      <span className="font-digits font-black text-slate-950 dark:text-white">3</span> دسته:{' '}
+                      <span
+                        className="font-digits text-sm sm:text-base font-black"
+                        style={{ color: isDark ? '#34d399' : '#047857' }}
+                      >
+                        {formatToman(settings.rate3Controllers)}
+                      </span>
+                    </span>
+                    <span aria-hidden="true" className="text-slate-400 dark:text-slate-500">
+                      ·
+                    </span>
+                    <span>
+                      <span className="font-digits font-black text-slate-950 dark:text-white">4</span> دسته:{' '}
+                      <span
+                        className="font-digits text-sm sm:text-base font-black"
+                        style={{ color: isDark ? '#34d399' : '#047857' }}
+                      >
+                        {formatToman(settings.rate4Controllers)}
+                      </span>{' '}
+                      <span className="text-xs font-medium text-slate-600 dark:text-slate-300">تومان</span>
+                    </span>
+                  </div>
+
+                  {/* Jalali Clock, Live PC/Phone Sync & Quick Color/Theme Toggle */}
+                  <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 min-w-0">
+                    <div className="inline-flex items-center gap-1.5 font-digits text-xs sm:text-sm text-slate-800 dark:text-slate-100 font-bold">
+                      <Clock className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
+                      <span>{todayStamp.jalaliDate} · {todayStamp.jalaliTime}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowSyncModal(true)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-200/75 dark:bg-white/5 hover:bg-slate-300/80 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/15 text-[11px] sm:text-xs text-slate-800 dark:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          activeWorkspaceId && isOnline
+                            ? 'bg-emerald-500'
+                            : activeWorkspaceId
+                              ? 'bg-amber-400'
+                              : 'bg-amber-400'
+                        }`}
+                      />
+                      <MonitorSmartphone className="w-3.5 h-3.5" style={{ color: accent }} />
+                      <span>
+                        {activeWorkspaceId
+                          ? isOnline
+                            ? 'همگام‌سازی زنده متصل'
+                            : 'آفلاین (ذخیره موقت)'
+                          : 'اتصال گوشی و کامپیوتر'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowToolsModal(true)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-200/75 dark:bg-white/5 hover:bg-slate-300/80 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/15 text-[11px] sm:text-xs text-slate-800 dark:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <ClipboardList className="w-3.5 h-3.5" style={{ color: accent }} />
+                      <span>صف و ابزارها</span>
+                      {waitlist.length > 0 ? (
+                        <span className="font-digits px-1.5 py-0.2 rounded bg-amber-500 text-slate-950 text-[10px] font-black leading-4">
+                          {waitlist.length}
+                        </span>
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowCreditModal(true)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-200/75 dark:bg-white/5 hover:bg-slate-300/80 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/15 text-[11px] sm:text-xs text-slate-800 dark:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Wallet className="w-3.5 h-3.5" style={{ color: accent }} />
+                      <span>حساب اعتباری</span>
+                      {customers.some((c) => (c.accountBalance || 0) < 0) ? (
+                        <span className="font-digits px-1.5 py-0.2 rounded bg-amber-500 text-slate-950 text-[10px] font-black leading-4">
+                          {customers.filter((c) => (c.accountBalance || 0) < 0).length}
+                        </span>
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowThemePicker((v) => !v)}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-200/75 dark:bg-white/5 hover:bg-slate-300/80 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/15 text-[11px] sm:text-xs text-slate-800 dark:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Palette className="w-3.5 h-3.5" style={{ color: accent }} />
+                      <span>تغییر رنگ</span>
+                    </button>
+                    <button
+                      type="button"
+                      title={isDark ? 'تغییر به حالت روشن' : 'تغییر به حالت تاریک'}
+                      onClick={() =>
+                        handleSaveSettings({
+                          ...settings,
+                          colorMode: isDark ? 'light' : 'dark',
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-200/75 dark:bg-white/5 hover:bg-slate-300/80 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/15 text-[11px] sm:text-xs text-slate-800 dark:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      {isDark ? (
+                        <>
+                          <Sun className="w-3.5 h-3.5 text-amber-400" />
+                          <span>حالت روشن</span>
+                        </>
+                      ) : (
+                        <>
+                          <Moon className="w-3.5 h-3.5 text-slate-700" />
+                          <span>حالت تاریک</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      title="فعال یا غیرفعال کردن حالت سبک برای گوشی و سیستم ضعیف"
+                      onClick={toggleLiteMode}
+                      style={
+                        liteMode
+                          ? {
+                              borderColor: hexToRgba(accent, 0.6),
+                              backgroundColor: hexToRgba(accent, 0.16),
+                            }
+                          : undefined
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] sm:text-xs transition-colors cursor-pointer whitespace-nowrap ${
+                        liteMode
+                          ? 'text-slate-900 dark:text-white font-semibold'
+                          : 'bg-slate-200/75 dark:bg-white/5 hover:bg-slate-300/80 dark:hover:bg-white/10 border-slate-300/80 dark:border-white/15 text-slate-800 dark:text-slate-200'
+                      }`}
+                    >
+                      <Zap
+                        className="w-3.5 h-3.5"
+                        style={{ color: liteMode ? accent : undefined }}
+                      />
+                      <span>{liteMode ? 'حالت سبک: روشن' : 'حالت سبک'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Quick Inline Color & Surface Customizer */}
+                {showThemePicker ? (
+                  <div className="pt-3 border-t border-slate-200/80 dark:border-white/10 flex flex-wrap items-center justify-between gap-4 text-xs">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">رنگ دکمه‌ها:</span>
+                      {ACCENT_COLOR_PRESETS.map((p) => {
+                        const active = accent.toLowerCase() === p.color.toLowerCase();
+                        return (
+                          <button
+                            key={p.color}
+                            type="button"
+                            title={p.label}
+                            onClick={() =>
+                              handleSaveSettings({ ...settings, themeColor: p.color })
+                            }
+                            className={`w-6 h-6 rounded-full border-2 transition-transform cursor-pointer ${
+                              active
+                                ? 'border-slate-900 dark:border-white scale-110'
+                                : 'border-slate-400/50 dark:border-white/25 hover:scale-105'
+                            }`}
+                            style={{ backgroundColor: p.color }}
+                          />
+                        );
+                      })}
+                      <label className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-slate-100 dark:bg-black/40 border border-slate-300 dark:border-white/15 cursor-pointer">
+                        <input
+                          type="color"
+                          value={accent}
+                          onChange={(e) =>
+                            handleSaveSettings({ ...settings, themeColor: e.target.value })
+                          }
+                          className="w-4 h-4 bg-transparent border-0 cursor-pointer"
+                        />
+                        <span className="text-[11px] text-slate-700 dark:text-slate-300">دلخواه</span>
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-slate-500 dark:text-slate-400">رنگ پس‌زمینه:</span>
+                      {BACKGROUND_COLOR_PRESETS.slice(0, 5).map((p) => {
+                        const active =
+                          settings.backgroundId === 'solid-color' &&
+                          (settings.bgColor || '#080d14').toLowerCase() ===
+                            p.color.toLowerCase();
+                        return (
+                          <button
+                            key={p.color}
+                            type="button"
+                            title={p.label}
+                            onClick={() => handleQuickBgColorChange(p.color, true)}
+                            className={`w-6 h-6 rounded-full border-2 transition-transform cursor-pointer ${
+                              active
+                                ? 'border-slate-900 dark:border-white scale-110'
+                                : 'border-slate-400/60 dark:border-white/25 hover:scale-105'
+                            }`}
+                            style={{ backgroundColor: p.color }}
+                          />
+                        );
+                      })}
+                      <label className="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-slate-100 dark:bg-black/40 border border-slate-300 dark:border-white/15 cursor-pointer">
+                        <input
+                          type="color"
+                          value={
+                            /^#[0-9a-fA-F]{6}$/.test(settings.bgColor || '')
+                              ? settings.bgColor
+                              : '#080d14'
+                          }
+                          onChange={(e) => handleQuickBgColorChange(e.target.value, false)}
+                          className="w-4 h-4 bg-transparent border-0 cursor-pointer"
+                        />
+                        <span className="text-[11px] text-slate-700 dark:text-slate-300">پس‌زمینه دلخواه</span>
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-slate-500 dark:text-slate-400 ml-1">پس‌زمینه ستون‌ها:</span>
+                      {(Object.keys(SURFACE_THEMES) as SurfaceThemeId[]).map((id) => {
+                        const s = SURFACE_THEMES[id];
+                        const active = settings.surfaceTheme === id;
+                        return (
+                          <button
+                            key={id}
+                            type="button"
+                            onClick={() =>
+                              handleSaveSettings({ ...settings, surfaceTheme: id })
+                            }
+                            className={`px-2.5 py-1 rounded-md border text-[11px] transition-colors cursor-pointer ${
+                              active
+                                ? 'border-slate-900 dark:border-white text-slate-900 dark:text-white bg-slate-200 dark:bg-white/15 font-semibold'
+                                : 'border-slate-300/70 dark:border-white/10 text-slate-700 dark:text-slate-300 bg-white/60 dark:bg-black/30 hover:bg-white dark:hover:bg-white/5'
+                            }`}
+                          >
+                            {s.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
+              {/* Independent Locked Daily Revenue Statistics Card on Main Dashboard */}
+              <DailyRevenueCard
+                settings={settings}
+                todayStats={todayStats}
+                jalaliDate={todayStamp.jalaliDate}
+                onUpdatePinHash={async (nextHash) => {
+                  await handleSaveSettings({
+                    ...settings,
+                    statsPinHash: nextHash,
+                  });
+                }}
+                onOpenFullReports={() => {
+                  requestOpenSettings('reports');
+                }}
+              />
+
+              {/* 4 Console Columns: strictly 1-column stacked on mobile, 2 on tablet/medium, 4 on desktop */}
+              <div className="console-cards-grid items-stretch">
+                {stations.map((station, idx) => {
+                  const isAlarm =
+                    station.status === 'alarm' ||
+                    station.coPlayer?.status === 'alarm';
+                  const glowColor = isAlarm
+                    ? 'rgba(244, 63, 94, 0.58)'
+                    : hexToRgba(accent, 0.48);
+                  const glowSoft = isAlarm
+                    ? 'rgba(244, 63, 94, 0.25)'
+                    : hexToRgba(accent, 0.22);
+
+                  return (
+                    <motion.div
+                      key={station.stationNumber}
+                      initial={{ opacity: 0, y: 18, scale: 0.97 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      transition={{
+                        duration: 0.34,
+                        delay: idx * 0.055,
+                        ease: [0.22, 1, 0.36, 1],
+                      }}
+                      style={
+                        {
+                          '--card-glow-color': glowColor,
+                          '--card-glow-soft': glowSoft,
+                        } as React.CSSProperties
+                      }
+                      className="group/card console-card-glow console-card-item relative flex flex-col rounded-2xl min-w-0 w-full max-w-full overflow-hidden"
+                    >
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute inset-0 rounded-2xl opacity-0 group-hover/card:opacity-100 transition-opacity duration-300 ease-out"
+                        style={{
+                          background: `radial-gradient(120% 90% at 50% 0%, ${glowSoft}, transparent 70%)`,
+                          boxShadow: `inset 0 0 0 1px ${glowColor}`,
+                        }}
+                      />
+                      <ConsoleCard
+                        station={station}
+                        nowMs={nowMs}
+                        settings={settings}
+                        onStart={handleStartStation}
+                        onUpdateControllers={handleUpdateControllers}
+                        onChangeAlarmSound={handleChangeAlarmSound}
+                        onChangeRoundingMode={handleChangeRoundingMode}
+                        onTogglePause={handleTogglePause}
+                        onExtendTime={handleExtendTime}
+                        onChangeExtraRounds={handleChangeExtraRounds}
+                        onSilenceAlarm={handleSilenceAlarm}
+                        onCancelSession={handleCancelSession}
+                        onStartCoPlayer={handleStartCoPlayer}
+                        onToggleCoPlayerPause={handleToggleCoPlayerPause}
+                        onExtendCoPlayerTime={handleExtendCoPlayerTime}
+                        onSilenceCoPlayerAlarm={handleSilenceCoPlayerAlarm}
+                        onResetCoPlayer={handleResetCoPlayer}
+                        onClearStationBuffet={handleClearStationBuffet}
+                        onOpenBuffetForStation={handleOpenBuffetForStation}
+                        onRequestTransfer={(num) =>
+                          setTransferSourceStationNumber(num)
+                        }
+                        onRequestCheckout={(
+                          st,
+                          method,
+                          liveAmount,
+                          elapsedSeconds,
+                          coAmount,
+                          coElapsedSeconds,
+                        ) =>
+                          setCheckoutReq({
+                            station: st,
+                            method,
+                            liveAmount,
+                            elapsedSeconds,
+                            coAmount,
+                            coElapsedSeconds,
+                          })
+                        }
+                      />
+                    </motion.div>
+                  );
+                })}
+              </div>
+            </motion.div>
+          ) : activeView === 'buffet' ? (
+            <motion.div
+              key="view-buffet"
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+            >
+              <Suspense fallback={<ViewLoadingFallback />}>
+                <BuffetPanel
+                  settings={settings}
+                  stations={stations}
+                  cartQuantities={buffetCart}
+                  priceOverrides={buffetPriceOverrides}
+                  coffeeOrders={coffeeOrders}
+                  selectedStation={selectedBuffetStation}
+                  onSelectStation={setSelectedBuffetStation}
+                  onUpdateCartQty={handleUpdateCartQty}
+                  onUpdateItemPrice={handleUpdateBuffetPrice}
+                  onResetAllPrices={handleResetBuffetPrices}
+                  onQuickStandaloneCoffee={handleQuickStandaloneCoffee}
+                  onAdvanceCoffeeStatus={handleAdvanceCoffeeStatus}
+                  onSettleCoffeeOrder={handleSettleCoffeeOrder}
+                  onDeleteCoffeeOrder={handleDeleteCoffeeOrder}
+                  onBackToConsoles={() => setActiveView('main')}
+                />
+              </Suspense>
+            </motion.div>
+          ) : (
+            <motion.div
+              key="view-settings"
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+            >
+              <Suspense fallback={<ViewLoadingFallback />}>
+                <SettingsPanel
+                  settings={settings}
+                  customBgImage={customBgImage}
+                  transactions={transactions}
+                  debtors={debtors}
+                  expenses={expenses}
+                  shiftClosings={shiftClosings}
+                  alerts={alerts}
+                  coffeeOrdersCount={coffeeOrders.length}
+                  activeStationsCount={
+                    stations.filter((s) => s.status !== 'idle').length
+                  }
+                  unreadAlertsCount={unreadAlertsCount}
+                  localDeviceId={localDeviceId}
+                  localDeviceLabel={localDeviceLabel}
+                  initialTab={settingsInitialTab}
+                  onChangeDeviceLabel={handleChangeDeviceLabel}
+                  onPreviewSettings={handlePreviewSettings}
+                  onSaveSettings={handleSaveSettings}
+                  onUploadCustomBgImage={handleUploadCustomBgImage}
+                  onRemoveCustomBgImage={handleRemoveCustomBgImage}
+                  onExportBackup={handleExportJsonBackup}
+                  onRestoreBackup={handleRestoreJsonBackup}
+                  onDeleteTransaction={handleDeleteTransaction}
+                  onAddDebtor={handleAddDebtor}
+                  onSettleDebtor={handleSettleDebtor}
+                  onDeleteDebtor={handleDeleteDebtor}
+                  onAddExpense={handleAddExpense}
+                  onDeleteExpense={handleDeleteExpense}
+                  onAddShiftClosing={handleAddShiftClosing}
+                  onDeleteShiftClosing={handleDeleteShiftClosing}
+                  onDeleteAlert={handleDeleteAlert}
+                  onClearAllAlerts={handleClearAllAlerts}
+                  onMarkAlertsRead={handleMarkAlertsRead}
+                  onBackToConsoles={() => setActiveView('main')}
+                  onLockManager={() => {
+                    setManagerUnlocked(false);
+                    setActiveView('main');
+                  }}
+                  networkDiagnostics={networkDiagnostics}
+                  isSignedIn={Boolean(uid)}
+                  userEmail={user?.email ?? null}
+                  isLinkedToOther={Boolean(linkedShopId && uid && linkedShopId !== uid)}
+                  liteMode={liteMode}
+                  onToggleLiteMode={toggleLiteMode}
+                  keepAwake={keepAwake}
+                  keepAwakeSupported={keepAwakeSupported}
+                  onToggleKeepAwake={toggleKeepAwake}
+                  lastBackupAt={lastBackupAt}
+                  onOpenSyncModal={() => setShowSyncModal(true)}
+                  onSignIn={handleSignIn}
+                />
+              </Suspense>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </main>
+
+      <Suspense fallback={null}>
+        {checkoutReq ? (
+          <CheckoutModal
+            request={checkoutReq}
+            settings={settings}
+            customers={customers}
+            onClose={() => setCheckoutReq(null)}
+            onConfirmPayment={handleConfirmPayment}
+            onConfirmDebtor={handleConfirmDebtorFromStation}
+            onConfirmSplitPayment={handleConfirmSplitPayment}
+          />
+        ) : null}
+
+        {showToolsModal ? (
+          <ToolsHubModal
+            open={showToolsModal}
+            onClose={() => setShowToolsModal(false)}
+            settings={settings}
+            stations={stations}
+            nowMs={nowMs}
+            waitlist={waitlist}
+            customers={customers}
+            tournaments={tournaments}
+            onAddWaitlist={handleAddWaitlist}
+            onDeleteWaitlist={handleDeleteWaitlist}
+            onSeatWaitlist={handleSeatWaitlist}
+            onSaveCustomer={handleAddCustomer}
+            onUpdateCustomer={handleUpdateCustomer}
+            onDeleteCustomer={handleDeleteCustomer}
+            onUpdateLoyaltyTarget={async (hours) => {
+              await handleSaveSettings({ ...settings, loyaltyHoursTarget: hours });
+            }}
+            onCreateTournament={handleCreateTournament}
+            onUpdateTournament={handleUpdateTournament}
+            onDeleteTournament={handleDeleteTournament}
+          />
+        ) : null}
+
+        {showCreditModal ? (
+          <CreditAccountsModal
+            open={showCreditModal}
+            onClose={() => setShowCreditModal(false)}
+            settings={settings}
+            customers={customers}
+            creditLedger={creditLedger}
+            alerts={alerts}
+            onCreateCustomer={handleCreateCreditCustomer}
+            onRecordMovement={handleRecordCreditMovement}
+            onConfirmParentDeposit={handleConfirmParentDeposit}
+          />
+        ) : null}
+
+        {buffetModalStationNumber ? (
+          <StationBuffetModal
+            station={
+              stations.find((s) => s.stationNumber === buffetModalStationNumber) ?? null
+            }
+            catalog={buffetCatalog}
+            settings={settings}
+            onClose={() => setBuffetModalStationNumber(null)}
+            onAttachItemsToStation={handleAttachSelectedBuffetItems}
+            onOpenFullBuffetPage={(stNum) => {
+              setSelectedBuffetStation(stNum);
+              setActiveView('buffet');
+            }}
+          />
+        ) : null}
+
+        {transferSourceStationNumber ? (
+          <TransferStationModal
+            sourceStation={
+              stations.find(
+                (s) => s.stationNumber === transferSourceStationNumber,
+              ) ?? null
+            }
+            stations={stations}
+            nowMs={nowMs}
+            settings={settings}
+            onClose={handleCloseTransferModal}
+            onConfirmTransfer={handleTransferStation}
+          />
+        ) : null}
+
+        {managerAuthPrompt ? (
+          <ManagerAuthModal
+            open={Boolean(managerAuthPrompt)}
+            title={managerAuthPrompt.title || 'احراز هویت مدیر'}
+            settings={settings}
+            onSuccess={() => {
+              const pending = managerAuthPrompt;
+              setManagerAuthPrompt(null);
+              if (!pending) return;
+              if (pending.action === 'settings') {
+                setManagerUnlocked(true);
+                setSettingsInitialTab(pending.targetTab || 'general');
+                setActiveView('settings');
+                if (pending.targetTab === 'alerts') {
+                  setUnreadAlertsCount(0);
+                }
+              } else if (pending.action === 'signout') {
+                void executeSignOut();
+              }
+            }}
+            onClose={() => setManagerAuthPrompt(null)}
+          />
+        ) : null}
+
+        {showSyncModal ? (
+          <SyncModal
+            open={showSyncModal}
+            onClose={() => setShowSyncModal(false)}
+            userEmail={user?.email ?? null}
+            userUid={uid}
+            linkedShopId={linkedShopId}
+            coOwnerEmail={settings.coOwnerEmail}
+            themeColor={accent}
+            authBusy={authBusy}
+            isOnline={isOnline}
+            liteMode={liteMode}
+            onToggleLiteMode={toggleLiteMode}
+            onSignIn={handleSignIn}
+            onSaveCoOwnerEmail={async (email) => {
+              await handleSaveSettings({ ...settings, coOwnerEmail: email });
+            }}
+            onLinkShopId={handleLinkShopId}
+          />
+        ) : null}
+      </Suspense>
+
+      {activeView !== 'settings' ? (
+        <BuffetFloatingCart
+          items={buffetCartItems}
+          stations={stations}
+          settings={settings}
+          selectedStation={selectedBuffetStation}
+          onSelectStation={setSelectedBuffetStation}
+          onUpdateQty={handleUpdateCartQty}
+          onClearCart={handleClearBuffetCart}
+          onAttachToStation={handleAttachBuffetToStation}
+          onDirectCheckout={handleDirectBuffetCheckout}
+          onCreateCoffeeOrder={handleCreateCoffeeOrderFromCart}
+        />
+      ) : null}
+
+      {authError || !isOnline ? (
+        <div className="fixed bottom-3 left-3 z-[70] flex flex-col items-start gap-2 max-w-[min(92vw,420px)]">
+          {authError ? (
+            <div
+              role="alert"
+              className="inline-flex items-center gap-2 rounded-xl border border-rose-500/60 bg-rose-950/95 text-rose-100 px-3 py-2 text-[11px] font-semibold shadow-lg"
+            >
+              <span>{authError}</span>
+              <button
+                type="button"
+                onClick={() => setAuthError(null)}
+                aria-label="بستن پیام خطا"
+                className="p-0.5 rounded hover:bg-rose-800/70 transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          ) : null}
+          {!isOnline ? (
+            <button
+              type="button"
+              onClick={() => requestOpenSettings('network')}
+              role="status"
+              className="inline-flex items-center gap-2 rounded-xl border border-amber-500/60 bg-amber-950/95 hover:bg-amber-900 text-amber-100 px-3 py-2 text-[11px] font-semibold shadow-lg cursor-pointer transition-colors"
+            >
+              <WifiOff className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>حالت آفلاین — تغییرات پس از اتصال اینترنت همگام می‌شوند</span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      <datalist id="mrfifa-customers-list">
+        {customers.map((c) => (
+          <option key={c.id} value={c.name} />
+        ))}
+      </datalist>
+    </div>
+    </MotionConfig>
+  );
+}

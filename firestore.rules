@@ -1,0 +1,678 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isCoOwner(userId) {
+      return isSignedIn()
+        && request.auth.token.email != null
+        && request.auth.token.email.size() > 0
+        && exists(/databases/$(database)/documents/workspaces/$(userId)/config/settings)
+        && get(/databases/$(database)/documents/workspaces/$(userId)/config/settings).data.coOwnerEmail == request.auth.token.email;
+    }
+
+    function isWorkspaceMember(userId) {
+      return isOwner(userId) || isCoOwner(userId);
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidJalaliDate(v) {
+      return v is string && v.size() <= 16 && v.matches('^[0-9]{4}/[0-9]{2}/[0-9]{2}$');
+    }
+
+    function isValidJalaliMonth(v) {
+      return v is string && v.size() <= 10 && v.matches('^[0-9]{4}/[0-9]{2}$');
+    }
+
+    function isValidJalaliTime(v) {
+      return v is string && v.size() <= 12 && v.matches('^[0-9]{2}:[0-9]{2}:[0-9]{2}$');
+    }
+
+    function isValidShopSettings(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'rate2Controllers', 'rate3Controllers', 'rate4Controllers',
+          'dailyCostPerConsole', 'posMode', 'posEndpoint', 'soundEnabled',
+          'themeColor', 'surfaceTheme', 'backgroundId',
+          'brandColor', 'brandFont', 'brandSize', 'uiFontFa', 'uiFontEn',
+          'overtimeRatePerHour', 'roundingStep',
+          'coOwnerEmail', 'tamperAlertsEnabled', 'colorMode', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'rate2Controllers', 'rate3Controllers', 'rate4Controllers',
+          'dailyCostPerConsole', 'posMode', 'posEndpoint', 'soundEnabled',
+          'themeColor', 'surfaceTheme', 'backgroundId', 'bgColor',
+          'brandColor', 'brandFont', 'brandSize', 'uiFontFa', 'uiFontEn',
+          'overtimeRatePerHour', 'extraRoundPrice', 'coPlayerRatePerHour', 'roundingStep',
+          'coOwnerEmail', 'tamperAlertsEnabled', 'colorMode', 'statsPinHash', 'loyaltyHoursTarget', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.rate2Controllers is number && data.rate2Controllers >= 0 && data.rate2Controllers <= 100000000
+        && data.rate3Controllers is number && data.rate3Controllers >= 0 && data.rate3Controllers <= 100000000
+        && data.rate4Controllers is number && data.rate4Controllers >= 0 && data.rate4Controllers <= 100000000
+        && data.dailyCostPerConsole is number && data.dailyCostPerConsole >= 0 && data.dailyCostPerConsole <= 100000000
+        && data.posMode is string && data.posMode in ['manual', 'local-bridge', 'web-serial']
+        && data.posEndpoint is string && data.posEndpoint.size() <= 200
+        && data.soundEnabled is bool
+        && data.themeColor is string && data.themeColor.size() >= 4 && data.themeColor.size() <= 16
+        && data.surfaceTheme is string && data.surfaceTheme in ['slate', 'obsidian', 'graphite', 'emerald-dark', 'crimson-dark']
+        && data.backgroundId is string && data.backgroundId in [
+          'solid-color', 'custom-image',
+          'arena-live', 'neon-fifa-pitch', 'gaming-lounge-vip', 'trophy-cup-stage',
+          'controller-closeup', 'night-arena-crowd', 'dark-industrial-lounge',
+          'ucl-stadium', 'ps5-lounge', 'fifa-pitch', 'esports-stage', 'lounge-dark', 'console-duo'
+        ]
+        && (!('bgColor' in data) || (data.bgColor is string && data.bgColor.size() >= 4 && data.bgColor.size() <= 16))
+        && data.brandColor is string && data.brandColor.size() >= 4 && data.brandColor.size() <= 16
+        && data.brandFont is string && data.brandFont in ['orbitron', 'bebas', 'black-ops', 'audiowide', 'cinzel']
+        && data.brandSize is string && data.brandSize in ['sm', 'md', 'lg', 'xl']
+        && data.uiFontFa is string && data.uiFontFa in ['rubik', 'vazirmatn', 'readex', 'baloo', 'lalezar', 'el-messiri', 'cairo', 'ibm-plex-ar', 'markazi', 'noto-kufi']
+        && data.uiFontEn is string && data.uiFontEn in ['oxanium', 'exo2', 'chakra', 'orbitron', 'teko', 'russo', 'rajdhani', 'saira', 'jetbrains', 'space-mono']
+        && data.overtimeRatePerHour is number && data.overtimeRatePerHour >= 0 && data.overtimeRatePerHour <= 100000000
+        && (!('extraRoundPrice' in data) || (data.extraRoundPrice is number && data.extraRoundPrice >= 0 && data.extraRoundPrice <= 100000000))
+        && (!('coPlayerRatePerHour' in data) || (data.coPlayerRatePerHour is number && data.coPlayerRatePerHour >= 0 && data.coPlayerRatePerHour <= 100000000))
+        && data.roundingStep is number && data.roundingStep in [1000, 5000, 10000]
+        && data.coOwnerEmail is string && data.coOwnerEmail.size() <= 120
+        && data.tamperAlertsEnabled is bool
+        && data.colorMode is string && data.colorMode in ['dark', 'light']
+        && (!('statsPinHash' in data) || (data.statsPinHash is string && data.statsPinHash.size() <= 128))
+        && (!('loyaltyHoursTarget' in data) || (data.loyaltyHoursTarget is number && data.loyaltyHoursTarget >= 1 && data.loyaltyHoursTarget <= 100))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidCoPlayer(cp) {
+      return cp is map
+        && cp.keys().hasAll([
+          'status', 'mode', 'startTimeMs', 'targetEndTimeMs', 'durationMinutes',
+          'isPaused', 'pausedAtMs', 'accumulatedPausedMs', 'customerName'
+        ])
+        && cp.keys().hasOnly([
+          'status', 'mode', 'startTimeMs', 'targetEndTimeMs', 'durationMinutes',
+          'isPaused', 'pausedAtMs', 'accumulatedPausedMs', 'customerName'
+        ])
+        && cp.status is string && cp.status in ['idle', 'running', 'alarm']
+        && cp.mode is string && cp.mode in ['timed', 'open']
+        && cp.startTimeMs is number && cp.startTimeMs >= 0
+        && cp.targetEndTimeMs is number && cp.targetEndTimeMs >= 0
+        && cp.durationMinutes is number && cp.durationMinutes >= 0 && cp.durationMinutes <= 1440
+        && cp.isPaused is bool
+        && cp.pausedAtMs is number && cp.pausedAtMs >= 0
+        && cp.accumulatedPausedMs is number && cp.accumulatedPausedMs >= 0
+        && cp.customerName is string && cp.customerName.size() <= 80;
+    }
+
+    function isValidActiveStation(data, userId, stationId) {
+      return data.keys().hasAll([
+          'ownerId', 'stationNumber', 'status', 'mode', 'controllers',
+          'startTimeMs', 'targetEndTimeMs', 'durationMinutes',
+          'isPaused', 'pausedAtMs', 'accumulatedPausedMs', 'alarmSound',
+          'customerName', 'roundingMode', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'stationNumber', 'status', 'mode', 'controllers',
+          'startTimeMs', 'targetEndTimeMs', 'durationMinutes',
+          'isPaused', 'pausedAtMs', 'accumulatedPausedMs', 'alarmSound',
+          'customerName', 'roundingMode', 'buffetAmount', 'buffetSummary', 'extraRounds', 'coPlayer', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.stationNumber is number
+        && ((stationId == '1' && data.stationNumber == 1)
+          || (stationId == '2' && data.stationNumber == 2)
+          || (stationId == '3' && data.stationNumber == 3)
+          || (stationId == '4' && data.stationNumber == 4))
+        && data.status is string && data.status in ['idle', 'running', 'alarm']
+        && data.mode is string && data.mode in ['timed', 'open']
+        && data.controllers is number && data.controllers in [1, 2, 3, 4]
+        && data.startTimeMs is number && data.startTimeMs >= 0
+        && data.targetEndTimeMs is number && data.targetEndTimeMs >= 0
+        && data.durationMinutes is number && data.durationMinutes >= 0 && data.durationMinutes <= 1440
+        && data.isPaused is bool
+        && data.pausedAtMs is number && data.pausedAtMs >= 0
+        && data.accumulatedPausedMs is number && data.accumulatedPausedMs >= 0
+        && data.alarmSound is string && data.alarmSound in ['whistle', 'stadium', 'champions', 'bell', 'arcade', 'gong', 'siren', 'goal', 'chime', 'sonar']
+        && data.customerName is string && data.customerName.size() <= 80
+        && data.roundingMode is string && data.roundingMode in ['none', 'up', 'down']
+        && (!('buffetAmount' in data) || (data.buffetAmount is number && data.buffetAmount >= 0 && data.buffetAmount <= 500000000))
+        && (!('buffetSummary' in data) || (data.buffetSummary is string && data.buffetSummary.size() <= 200))
+        && (!('extraRounds' in data) || (data.extraRounds is number && data.extraRounds >= 0 && data.extraRounds <= 999))
+        && (!('coPlayer' in data) || isValidCoPlayer(data.coPlayer))
+        && data.updatedAt == request.time;
+    }
+
+    function isValidTransaction(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'stationNumber', 'type', 'controllers', 'mode',
+          'startTimeMs', 'endTimeMs', 'durationSeconds', 'amount',
+          'paymentMethod', 'posRef', 'jalaliDate', 'jalaliMonth', 'jalaliTime',
+          'note', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'stationNumber', 'type', 'controllers', 'mode',
+          'startTimeMs', 'endTimeMs', 'durationSeconds', 'amount',
+          'paymentMethod', 'posRef', 'jalaliDate', 'jalaliMonth', 'jalaliTime',
+          'note', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.stationNumber is number && data.stationNumber in [0, 1, 2, 3, 4]
+        && data.type is string && data.type in ['session', 'debt_payment', 'buffet', 'coffee']
+        && data.controllers is number && data.controllers in [1, 2, 3, 4]
+        && data.mode is string && data.mode in ['timed', 'open', 'debt', 'buffet', 'coffee']
+        && data.startTimeMs is number && data.startTimeMs >= 0
+        && data.endTimeMs is number && data.endTimeMs >= 0
+        && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 864000
+        && data.amount is number && data.amount >= 0 && data.amount <= 500000000
+        && data.paymentMethod is string && data.paymentMethod in ['cash', 'pos', 'card_to_card']
+        && data.posRef is string && data.posRef.size() <= 60
+        && isValidJalaliDate(data.jalaliDate)
+        && isValidJalaliMonth(data.jalaliMonth)
+        && isValidJalaliTime(data.jalaliTime)
+        && data.note is string && data.note.size() <= 120
+        && data.createdAt == request.time;
+    }
+
+    function isValidDebtor(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'firstName', 'lastName', 'phone', 'amount', 'originalAmount',
+          'stationNumber', 'jalaliDate', 'jalaliTime', 'status', 'note',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'firstName', 'lastName', 'phone', 'amount', 'originalAmount',
+          'stationNumber', 'jalaliDate', 'jalaliTime', 'status', 'note',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.firstName is string && data.firstName.size() >= 1 && data.firstName.size() <= 60
+        && data.lastName is string && data.lastName.size() >= 1 && data.lastName.size() <= 60
+        && data.phone is string && data.phone.size() >= 4 && data.phone.size() <= 20
+        && data.amount is number && data.amount >= 0 && data.amount <= 500000000
+        && data.originalAmount is number && data.originalAmount >= 0 && data.originalAmount <= 500000000
+        && data.stationNumber is number && data.stationNumber in [0, 1, 2, 3, 4]
+        && isValidJalaliDate(data.jalaliDate)
+        && isValidJalaliTime(data.jalaliTime)
+        && data.status is string && data.status in ['unpaid', 'partial', 'paid']
+        && data.note is string && data.note.size() <= 150
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidActivityAlert(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'deviceId', 'deviceLabel', 'stationNumber', 'category',
+          'actionTitle', 'details', 'jalaliDate', 'jalaliTime', 'createdAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'deviceId', 'deviceLabel', 'stationNumber', 'category',
+          'actionTitle', 'details', 'jalaliDate', 'jalaliTime', 'createdAtMs', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.deviceId is string && data.deviceId.size() >= 1 && data.deviceId.size() <= 64
+        && data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 60
+        && data.stationNumber is number && data.stationNumber in [0, 1, 2, 3, 4]
+        && data.category is string && data.category in [
+          'time', 'controllers', 'session', 'rounding', 'settings',
+          'debtor', 'transaction', 'buffet', 'coffee',
+          'waitlist', 'customer', 'expense', 'shift', 'tournament', 'credit'
+        ]
+        && data.actionTitle is string && data.actionTitle.size() >= 1 && data.actionTitle.size() <= 80
+        && data.details is string && data.details.size() <= 180
+        && isValidJalaliDate(data.jalaliDate)
+        && isValidJalaliTime(data.jalaliTime)
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && data.createdAt == request.time;
+    }
+
+    function isValidCoffeeOrder(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'stationNumber', 'customerName', 'itemsSummary',
+          'totalAmount', 'status', 'paymentStatus', 'jalaliDate', 'jalaliTime',
+          'note', 'createdAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'stationNumber', 'customerName', 'itemsSummary',
+          'totalAmount', 'status', 'paymentStatus', 'jalaliDate', 'jalaliTime',
+          'note', 'createdAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.stationNumber is number && data.stationNumber in [0, 1, 2, 3, 4]
+        && data.customerName is string && data.customerName.size() <= 80
+        && data.itemsSummary is string && data.itemsSummary.size() >= 1 && data.itemsSummary.size() <= 200
+        && data.totalAmount is number && data.totalAmount >= 0 && data.totalAmount <= 500000000
+        && data.status is string && data.status in ['queued', 'preparing', 'ready', 'delivered']
+        && data.paymentStatus is string && data.paymentStatus in ['paid_cash', 'paid_pos', 'paid_card_to_card', 'added_to_station', 'unpaid']
+        && isValidJalaliDate(data.jalaliDate)
+        && isValidJalaliTime(data.jalaliTime)
+        && data.note is string && data.note.size() <= 150
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidWaitlistEntry(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'customerName', 'phone', 'controllers', 'preferredMinutes',
+          'note', 'jalaliDate', 'jalaliTime', 'createdAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'customerName', 'phone', 'controllers', 'preferredMinutes',
+          'note', 'jalaliDate', 'jalaliTime', 'createdAtMs', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 80
+        && data.phone is string && data.phone.size() <= 20
+        && data.controllers is number && data.controllers in [1, 2, 3, 4]
+        && data.preferredMinutes is number && data.preferredMinutes >= 0 && data.preferredMinutes <= 1440
+        && data.note is string && data.note.size() <= 150
+        && isValidJalaliDate(data.jalaliDate)
+        && isValidJalaliTime(data.jalaliTime)
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && data.createdAt == request.time;
+    }
+
+    function isValidCustomer(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'phone', 'visitsCount', 'totalPlayedMinutes',
+          'loyaltyMinutes', 'totalSpent', 'freeHoursRedeemed', 'defaultDiscountPercent',
+          'note', 'lastVisitJalali', 'createdAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'phone', 'parentPhone', 'accountBalance', 'visitsCount', 'totalPlayedMinutes',
+          'loyaltyMinutes', 'totalSpent', 'freeHoursRedeemed', 'defaultDiscountPercent',
+          'note', 'lastVisitJalali', 'createdAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.phone is string && data.phone.size() <= 20
+        && (!('parentPhone' in data) || (data.parentPhone is string && data.parentPhone.size() <= 20))
+        && (!('accountBalance' in data) || (data.accountBalance is number && data.accountBalance >= -500000000 && data.accountBalance <= 500000000))
+        && data.visitsCount is number && data.visitsCount >= 0 && data.visitsCount <= 100000
+        && data.totalPlayedMinutes is number && data.totalPlayedMinutes >= 0 && data.totalPlayedMinutes <= 10000000
+        && data.loyaltyMinutes is number && data.loyaltyMinutes >= 0 && data.loyaltyMinutes <= 10000000
+        && data.totalSpent is number && data.totalSpent >= 0 && data.totalSpent <= 10000000000
+        && data.freeHoursRedeemed is number && data.freeHoursRedeemed >= 0 && data.freeHoursRedeemed <= 100000
+        && data.defaultDiscountPercent is number && data.defaultDiscountPercent >= 0 && data.defaultDiscountPercent <= 100
+        && data.note is string && data.note.size() <= 150
+        && data.lastVisitJalali is string && data.lastVisitJalali.size() <= 16
+        && (data.lastVisitJalali == '' || data.lastVisitJalali.matches('^[0-9]{4}/[0-9]{2}/[0-9]{2}$'))
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidExpense(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'category', 'amount', 'paymentMethod',
+          'jalaliDate', 'jalaliMonth', 'jalaliTime', 'note', 'createdAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'category', 'amount', 'paymentMethod',
+          'jalaliDate', 'jalaliMonth', 'jalaliTime', 'note', 'createdAtMs', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.category is string && data.category in ['buffet_stock', 'maintenance', 'utilities', 'rent', 'salary', 'other']
+        && data.amount is number && data.amount >= 1 && data.amount <= 500000000
+        && data.paymentMethod is string && data.paymentMethod in ['cash', 'pos', 'card_to_card']
+        && isValidJalaliDate(data.jalaliDate)
+        && isValidJalaliMonth(data.jalaliMonth)
+        && isValidJalaliTime(data.jalaliTime)
+        && data.note is string && data.note.size() <= 150
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && data.createdAt == request.time;
+    }
+
+    function isValidShiftClosing(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'operatorName', 'shiftLabel', 'openingCash', 'cashIncome',
+          'posIncome', 'cardToCardIncome', 'totalIncome', 'cashExpenses', 'totalExpenses',
+          'expectedCashInDrawer', 'countedCash', 'cashDifference', 'netProfit',
+          'transactionsCount', 'note', 'jalaliDate', 'jalaliTime', 'createdAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'operatorName', 'shiftLabel', 'openingCash', 'cashIncome',
+          'posIncome', 'cardToCardIncome', 'totalIncome', 'cashExpenses', 'totalExpenses',
+          'expectedCashInDrawer', 'countedCash', 'cashDifference', 'netProfit',
+          'transactionsCount', 'note', 'jalaliDate', 'jalaliTime', 'createdAtMs', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.operatorName is string && data.operatorName.size() >= 1 && data.operatorName.size() <= 60
+        && data.shiftLabel is string && data.shiftLabel.size() >= 1 && data.shiftLabel.size() <= 40
+        && data.openingCash is number && data.openingCash >= 0 && data.openingCash <= 500000000
+        && data.cashIncome is number && data.cashIncome >= 0 && data.cashIncome <= 500000000
+        && data.posIncome is number && data.posIncome >= 0 && data.posIncome <= 500000000
+        && data.cardToCardIncome is number && data.cardToCardIncome >= 0 && data.cardToCardIncome <= 500000000
+        && data.totalIncome is number && data.totalIncome >= 0 && data.totalIncome <= 500000000
+        && data.cashExpenses is number && data.cashExpenses >= 0 && data.cashExpenses <= 500000000
+        && data.totalExpenses is number && data.totalExpenses >= 0 && data.totalExpenses <= 500000000
+        && data.expectedCashInDrawer is number && data.expectedCashInDrawer >= -500000000 && data.expectedCashInDrawer <= 500000000
+        && data.countedCash is number && data.countedCash >= 0 && data.countedCash <= 500000000
+        && data.cashDifference is number && data.cashDifference >= -500000000 && data.cashDifference <= 500000000
+        && data.netProfit is number && data.netProfit >= -500000000 && data.netProfit <= 500000000
+        && data.transactionsCount is number && data.transactionsCount >= 0 && data.transactionsCount <= 100000
+        && data.note is string && data.note.size() <= 180
+        && isValidJalaliDate(data.jalaliDate)
+        && isValidJalaliTime(data.jalaliTime)
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && data.createdAt == request.time;
+    }
+
+    function isValidPlayerName(p) {
+      return p is string && p.size() >= 1 && p.size() <= 80;
+    }
+
+    function isValidTournamentMatch(m) {
+      return m is map
+        && m.keys().hasAll(['id', 'round', 'slot', 'playerA', 'playerB', 'scoreA', 'scoreB', 'winner'])
+        && m.keys().hasOnly(['id', 'round', 'slot', 'playerA', 'playerB', 'scoreA', 'scoreB', 'winner'])
+        && m.id is string && m.id.size() >= 1 && m.id.size() <= 24
+        && m.round is number && m.round in [1, 2, 3]
+        && m.slot is number && m.slot in [0, 1, 2, 3]
+        && m.playerA is string && m.playerA.size() <= 80
+        && m.playerB is string && m.playerB.size() <= 80
+        && m.scoreA is number && m.scoreA >= -1 && m.scoreA <= 99
+        && m.scoreB is number && m.scoreB >= -1 && m.scoreB <= 99
+        && m.winner is string && m.winner.size() <= 80;
+    }
+
+    function isValidTournament(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'size', 'entryFee', 'prizeNote', 'status',
+          'champion', 'players', 'matches', 'jalaliDate', 'createdAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'size', 'entryFee', 'prizeNote', 'status',
+          'champion', 'players', 'matches', 'jalaliDate', 'createdAtMs', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && data.size is number && data.size in [4, 8]
+        && data.entryFee is number && data.entryFee >= 0 && data.entryFee <= 500000000
+        && data.prizeNote is string && data.prizeNote.size() <= 120
+        && data.status is string && data.status in ['active', 'finished']
+        && data.champion is string && data.champion.size() <= 80
+        && data.players is list && data.players.size() == data.size
+        && isValidPlayerName(data.players[0]) && isValidPlayerName(data.players[1])
+        && isValidPlayerName(data.players[2]) && isValidPlayerName(data.players[3])
+        && (data.size == 4 || (
+          isValidPlayerName(data.players[4]) && isValidPlayerName(data.players[5])
+          && isValidPlayerName(data.players[6]) && isValidPlayerName(data.players[7])
+        ))
+        && data.matches is list && ((data.size == 4 && data.matches.size() == 3) || (data.size == 8 && data.matches.size() == 7))
+        && isValidTournamentMatch(data.matches[0]) && isValidTournamentMatch(data.matches[1])
+        && isValidTournamentMatch(data.matches[2])
+        && (data.size == 4 || (
+          isValidTournamentMatch(data.matches[3]) && isValidTournamentMatch(data.matches[4])
+          && isValidTournamentMatch(data.matches[5]) && isValidTournamentMatch(data.matches[6])
+        ))
+        && isValidJalaliDate(data.jalaliDate)
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidCreditLedgerEntry(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'customerId', 'customerName', 'type', 'amount', 'balanceAfter',
+          'paymentMethod', 'callerPhone', 'note', 'status', 'stationNumber',
+          'jalaliDate', 'jalaliTime', 'createdAtMs', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'customerId', 'customerName', 'type', 'amount', 'balanceAfter',
+          'paymentMethod', 'callerPhone', 'note', 'status', 'stationNumber',
+          'jalaliDate', 'jalaliTime', 'createdAtMs', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.customerId is string && isValidId(data.customerId)
+        && data.customerName is string && data.customerName.size() >= 1 && data.customerName.size() <= 80
+        && data.type is string && data.type in ['charge', 'credit', 'parent_deposit']
+        && data.amount is number && data.amount >= 1 && data.amount <= 500000000
+        && data.balanceAfter is number && data.balanceAfter >= -500000000 && data.balanceAfter <= 500000000
+        && data.paymentMethod is string && data.paymentMethod in ['cash', 'pos', 'card_to_card', 'none']
+        && data.callerPhone is string && data.callerPhone.size() <= 20
+        && data.note is string && data.note.size() <= 180
+        && data.status is string && data.status == 'confirmed'
+        && data.stationNumber is number && data.stationNumber in [0, 1, 2, 3, 4]
+        && isValidJalaliDate(data.jalaliDate)
+        && isValidJalaliTime(data.jalaliTime)
+        && data.createdAtMs is number && data.createdAtMs >= 0
+        && data.createdAt == request.time;
+    }
+
+    function isValidBuffetPriceOverride(data, userId) {
+      return data.keys().hasAll(['ownerId', 'price', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'price', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.price is number && data.price >= 0 && data.price <= 500000000
+        && data.updatedAt == request.time;
+    }
+
+    match /workspaces/{userId}/config/{configId} {
+      allow get: if isValidId(userId) && configId == 'settings'
+        && (isOwner(userId) || (isSignedIn() && resource != null && existing().coOwnerEmail == request.auth.token.email && request.auth.token.email.size() > 0));
+      allow list: if isValidId(userId) && isOwner(userId) && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(userId) && configId == 'settings' && isOwner(userId)
+        && isValidShopSettings(incoming(), userId);
+      allow update: if isValidId(userId) && configId == 'settings'
+        && isValidShopSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && (
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'rate2Controllers', 'rate3Controllers', 'rate4Controllers',
+            'dailyCostPerConsole', 'posMode', 'posEndpoint', 'soundEnabled',
+            'themeColor', 'surfaceTheme', 'backgroundId', 'bgColor',
+            'brandColor', 'brandFont', 'brandSize', 'uiFontFa', 'uiFontEn',
+            'overtimeRatePerHour', 'extraRoundPrice', 'coPlayerRatePerHour', 'roundingStep', 'coOwnerEmail', 'tamperAlertsEnabled', 'colorMode', 'statsPinHash', 'loyaltyHoursTarget', 'updatedAt'
+          ]))
+          || (isSignedIn() && existing().coOwnerEmail == request.auth.token.email && request.auth.token.email.size() > 0
+            && incoming().coOwnerEmail == existing().coOwnerEmail
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'rate2Controllers', 'rate3Controllers', 'rate4Controllers',
+              'dailyCostPerConsole', 'posMode', 'posEndpoint', 'soundEnabled',
+              'themeColor', 'surfaceTheme', 'backgroundId', 'bgColor',
+              'brandColor', 'brandFont', 'brandSize', 'uiFontFa', 'uiFontEn',
+              'overtimeRatePerHour', 'extraRoundPrice', 'coPlayerRatePerHour', 'roundingStep', 'tamperAlertsEnabled', 'colorMode', 'statsPinHash', 'loyaltyHoursTarget', 'updatedAt'
+            ]))
+        );
+      allow delete: if false;
+    }
+
+    match /workspaces/{userId}/stations/{stationId} {
+      allow get: if isValidId(userId) && stationId in ['1', '2', '3', '4'] && isWorkspaceMember(userId);
+      allow list: if isValidId(userId) && isWorkspaceMember(userId) && existing().ownerId == userId;
+      allow create: if isValidId(userId) && stationId in ['1', '2', '3', '4']
+        && isValidActiveStation(incoming(), userId, stationId)
+        && isWorkspaceMember(userId);
+      allow update: if isValidId(userId) && stationId in ['1', '2', '3', '4']
+        && isValidActiveStation(incoming(), userId, stationId)
+        && isWorkspaceMember(userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().stationNumber == existing().stationNumber
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'mode', 'controllers', 'startTimeMs', 'targetEndTimeMs',
+          'durationMinutes', 'isPaused', 'pausedAtMs', 'accumulatedPausedMs',
+          'alarmSound', 'customerName', 'roundingMode', 'buffetAmount', 'buffetSummary', 'extraRounds', 'coPlayer', 'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    match /workspaces/{userId}/transactions/{txId} {
+      allow get: if isValidId(userId) && isValidId(txId) && isWorkspaceMember(userId);
+      allow list: if isValidId(userId) && isWorkspaceMember(userId) && existing().ownerId == userId;
+      allow create: if isValidId(userId) && isValidId(txId)
+        && isValidTransaction(incoming(), userId)
+        && isWorkspaceMember(userId);
+      allow update: if false;
+      allow delete: if isValidId(userId) && isValidId(txId) && isWorkspaceMember(userId);
+    }
+
+    match /workspaces/{userId}/debtors/{debtorId} {
+      allow get: if isValidId(userId) && isValidId(debtorId) && isWorkspaceMember(userId);
+      allow list: if isValidId(userId) && isWorkspaceMember(userId) && existing().ownerId == userId;
+      allow create: if isValidId(userId) && isValidId(debtorId)
+        && isValidDebtor(incoming(), userId)
+        && isWorkspaceMember(userId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId) && isValidId(debtorId)
+        && isValidDebtor(incoming(), userId)
+        && isWorkspaceMember(userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().originalAmount == existing().originalAmount
+        && incoming().jalaliDate == existing().jalaliDate
+        && incoming().jalaliTime == existing().jalaliTime
+        && existing().status != 'paid'
+        && (
+          (incoming().diff(existing()).affectedKeys().hasOnly(['amount', 'status', 'note', 'updatedAt']))
+          || (incoming().diff(existing()).affectedKeys().hasOnly(['firstName', 'lastName', 'phone', 'note', 'updatedAt']))
+        );
+      allow delete: if isValidId(userId) && isValidId(debtorId) && isWorkspaceMember(userId);
+    }
+
+    match /workspaces/{userId}/alerts/{alertId} {
+      allow get: if isValidId(userId) && isValidId(alertId) && isWorkspaceMember(userId);
+      allow list: if isValidId(userId) && isWorkspaceMember(userId) && existing().ownerId == userId;
+      allow create: if isValidId(userId) && isValidId(alertId)
+        && isValidActivityAlert(incoming(), userId)
+        && isWorkspaceMember(userId);
+      allow update: if false;
+      allow delete: if isValidId(userId) && isValidId(alertId) && isWorkspaceMember(userId);
+    }
+
+    match /workspaces/{userId}/coffeeOrders/{orderId} {
+      allow get: if isValidId(userId) && isValidId(orderId) && isWorkspaceMember(userId);
+      allow list: if isValidId(userId) && isWorkspaceMember(userId) && existing().ownerId == userId;
+      allow create: if isValidId(userId) && isValidId(orderId)
+        && isValidCoffeeOrder(incoming(), userId)
+        && isWorkspaceMember(userId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId) && isValidId(orderId)
+        && isValidCoffeeOrder(incoming(), userId)
+        && isWorkspaceMember(userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdAtMs == existing().createdAtMs
+        && incoming().itemsSummary == existing().itemsSummary
+        && incoming().totalAmount == existing().totalAmount
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'paymentStatus', 'note', 'updatedAt']);
+      allow delete: if isValidId(userId) && isValidId(orderId) && isWorkspaceMember(userId);
+    }
+
+    match /workspaces/{userId}/waitlist/{entryId} {
+      allow get: if isValidId(userId) && isValidId(entryId) && isWorkspaceMember(userId);
+      allow list: if isValidId(userId) && isWorkspaceMember(userId) && existing().ownerId == userId;
+      allow create: if isValidId(userId) && isValidId(entryId)
+        && isValidWaitlistEntry(incoming(), userId)
+        && isWorkspaceMember(userId);
+      allow update: if false;
+      allow delete: if isValidId(userId) && isValidId(entryId) && isWorkspaceMember(userId);
+    }
+
+    match /workspaces/{userId}/customers/{customerId} {
+      allow get: if isValidId(userId) && isValidId(customerId) && isWorkspaceMember(userId);
+      allow list: if isValidId(userId) && isWorkspaceMember(userId) && existing().ownerId == userId;
+      allow create: if isValidId(userId) && isValidId(customerId)
+        && isValidCustomer(incoming(), userId)
+        && isWorkspaceMember(userId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId) && isValidId(customerId)
+        && isValidCustomer(incoming(), userId)
+        && isWorkspaceMember(userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdAtMs == existing().createdAtMs
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'phone', 'parentPhone', 'defaultDiscountPercent', 'note', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['visitsCount', 'totalPlayedMinutes', 'loyaltyMinutes', 'totalSpent', 'freeHoursRedeemed', 'lastVisitJalali', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['accountBalance', 'parentPhone', 'updatedAt'])
+        );
+      allow delete: if isValidId(userId) && isValidId(customerId) && isWorkspaceMember(userId);
+    }
+
+    match /workspaces/{userId}/expenses/{expenseId} {
+      allow get: if isValidId(userId) && isValidId(expenseId) && isWorkspaceMember(userId);
+      allow list: if isValidId(userId) && isWorkspaceMember(userId) && existing().ownerId == userId;
+      allow create: if isValidId(userId) && isValidId(expenseId)
+        && isValidExpense(incoming(), userId)
+        && isWorkspaceMember(userId);
+      allow update: if false;
+      allow delete: if isValidId(userId) && isValidId(expenseId) && isWorkspaceMember(userId);
+    }
+
+    match /workspaces/{userId}/shiftClosings/{shiftId} {
+      allow get: if isValidId(userId) && isValidId(shiftId) && isWorkspaceMember(userId);
+      allow list: if isValidId(userId) && isWorkspaceMember(userId) && existing().ownerId == userId;
+      allow create: if isValidId(userId) && isValidId(shiftId)
+        && isValidShiftClosing(incoming(), userId)
+        && isWorkspaceMember(userId);
+      allow update: if false;
+      allow delete: if isValidId(userId) && isValidId(shiftId) && isWorkspaceMember(userId);
+    }
+
+    match /workspaces/{userId}/tournaments/{tournamentId} {
+      allow get: if isValidId(userId) && isValidId(tournamentId) && isWorkspaceMember(userId);
+      allow list: if isValidId(userId) && isWorkspaceMember(userId) && existing().ownerId == userId;
+      allow create: if isValidId(userId) && isValidId(tournamentId)
+        && isValidTournament(incoming(), userId)
+        && isWorkspaceMember(userId)
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(userId) && isValidId(tournamentId)
+        && isValidTournament(incoming(), userId)
+        && isWorkspaceMember(userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().size == existing().size
+        && incoming().entryFee == existing().entryFee
+        && incoming().players == existing().players
+        && incoming().jalaliDate == existing().jalaliDate
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdAtMs == existing().createdAtMs
+        && (existing().status != 'finished' || isOwner(userId))
+        && incoming().diff(existing()).affectedKeys().hasOnly(['matches', 'status', 'champion', 'prizeNote', 'updatedAt']);
+      allow delete: if isValidId(userId) && isValidId(tournamentId) && isWorkspaceMember(userId);
+    }
+
+    match /workspaces/{userId}/creditLedger/{entryId} {
+      allow get: if isValidId(userId) && isValidId(entryId) && isWorkspaceMember(userId);
+      allow list: if isValidId(userId) && isWorkspaceMember(userId) && existing().ownerId == userId;
+      allow create: if isValidId(userId) && isValidId(entryId)
+        && isValidCreditLedgerEntry(incoming(), userId)
+        && isWorkspaceMember(userId)
+        && existsAfter(/databases/$(database)/documents/workspaces/$(userId)/customers/$(incoming().customerId));
+      allow update: if false;
+      allow delete: if isValidId(userId) && isValidId(entryId) && isWorkspaceMember(userId);
+    }
+
+    match /workspaces/{userId}/buffetPrices/{itemId} {
+      allow get: if isValidId(userId) && isValidId(itemId) && isWorkspaceMember(userId);
+      allow list: if isValidId(userId) && isWorkspaceMember(userId) && existing().ownerId == userId;
+      allow create: if isValidId(userId) && isValidId(itemId)
+        && isValidBuffetPriceOverride(incoming(), userId)
+        && isWorkspaceMember(userId);
+      allow update: if isValidId(userId) && isValidId(itemId)
+        && isValidBuffetPriceOverride(incoming(), userId)
+        && isWorkspaceMember(userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['price', 'updatedAt']);
+      allow delete: if isValidId(userId) && isValidId(itemId) && isWorkspaceMember(userId);
+    }
+  }
+}
