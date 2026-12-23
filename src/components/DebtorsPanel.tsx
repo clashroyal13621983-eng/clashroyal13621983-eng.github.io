@@ -3,24 +3,38 @@ import {
   ArrowLeftRight,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   CreditCard,
   MessageCircle,
   MessageSquare,
+  Pencil,
   Plus,
   Search,
   Smartphone,
   Trash2,
   UserCheck,
   Wallet,
+  X,
 } from 'lucide-react';
-import type { DebtorRecord, PaymentMethod } from '../types/gamenet';
+import type {
+  BankCardConfig,
+  DebtorRecord,
+  PaymentMethod,
+} from '../types/gamenet';
 import {
   PAYMENT_METHOD_OPTIONS,
   SCHEMA_LIMITS,
+  formatCardNumber,
+  getCardShortLabel,
   getPaymentMethodLabel,
 } from '../types/gamenet';
-import { formatToman, getJalaliStamp, toEnglishDigits } from '../utils/jalali';
+import {
+  formatDurationHMS,
+  formatToman,
+  getJalaliStamp,
+  toEnglishDigits,
+} from '../utils/jalali';
 import {
   buildDebtReminderMessage,
   buildSmsShareUrl,
@@ -30,26 +44,44 @@ import {
 
 interface DebtorsPanelProps {
   debtors: DebtorRecord[];
+  bankCards?: BankCardConfig[];
   onAddDebtor: (params: {
     firstName: string;
     lastName: string;
     phone: string;
     amount: number;
     stationNumber: 0 | 1 | 2 | 3 | 4;
+    durationSeconds?: number;
     note: string;
   }) => Promise<void>;
+  onEditDebtor?: (
+    debtorId: string,
+    updates: {
+      firstName: string;
+      lastName: string;
+      phone: string;
+      amount: number;
+      originalAmount: number;
+      stationNumber: 0 | 1 | 2 | 3 | 4;
+      durationSeconds: number;
+      note: string;
+    },
+  ) => Promise<void>;
   onSettleDebtor: (
     debtor: DebtorRecord,
     paidAmount: number,
     method: PaymentMethod,
     posRef?: string,
+    cardId?: string,
   ) => Promise<void>;
   onDeleteDebtor: (debtorId: string) => Promise<void>;
 }
 
 export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
   debtors,
+  bankCards = [],
   onAddDebtor,
+  onEditDebtor,
   onSettleDebtor,
   onDeleteDebtor,
 }) => {
@@ -58,6 +90,7 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
   const [phone, setPhone] = useState('');
   const [amount, setAmount] = useState('');
   const [stationNumber, setStationNumber] = useState<0 | 1 | 2 | 3 | 4>(0);
+  const [durationMinutes, setDurationMinutes] = useState('');
   const [note, setNote] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [filterStatus, setFilterStatus] = useState<'all' | 'open' | 'paid'>('open');
@@ -66,6 +99,17 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
   const [partialAmount, setPartialAmount] = useState<string>('');
   const [settleMethod, setSettleMethod] = useState<PaymentMethod>('cash');
   const [settleRef, setSettleRef] = useState<string>('');
+  const [settleCardId, setSettleCardId] = useState<string>('');
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editFirstName, setEditFirstName] = useState('');
+  const [editLastName, setEditLastName] = useState('');
+  const [editPhone, setEditPhone] = useState('');
+  const [editAmount, setEditAmount] = useState('');
+  const [editStationNumber, setEditStationNumber] = useState<0 | 1 | 2 | 3 | 4>(0);
+  const [editDurationMinutes, setEditDurationMinutes] = useState('');
+  const [editNote, setEditNote] = useState('');
+  const [editError, setEditError] = useState('');
+  const [editSaving, setEditSaving] = useState(false);
   const [reminderId, setReminderId] = useState<string | null>(null);
   const [reminderText, setReminderText] = useState<string>('');
   const [copiedReminderId, setCopiedReminderId] = useState<string | null>(null);
@@ -101,18 +145,15 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
     const numAmount = Number(toEnglishDigits(amount).replace(/[^\d]/g, '')) || 0;
     const cleanPhone = toEnglishDigits(phone).trim();
 
-    if (!firstName.trim() || !lastName.trim()) {
-      setFormError('نام و نام خانوادگی را وارد کنید.');
-      return;
-    }
-    if (cleanPhone.length < SCHEMA_LIMITS.PHONE_MIN) {
-      setFormError('شماره تلفن حداقل ۴ رقم باشد.');
+    if (!firstName.trim()) {
+      setFormError('نام مشتری را وارد کنید.');
       return;
     }
     if (numAmount <= 0 || numAmount > SCHEMA_LIMITS.MAX_AMOUNT) {
       setFormError('مبلغ بدهی معتبر وارد کنید.');
       return;
     }
+    const mins = Number(toEnglishDigits(durationMinutes).replace(/[^\d]/g, '')) || 0;
 
     await onAddDebtor({
       firstName: firstName.trim().slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
@@ -120,6 +161,7 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
       phone: cleanPhone.slice(0, SCHEMA_LIMITS.PHONE_MAX),
       amount: numAmount,
       stationNumber,
+      durationSeconds: mins > 0 ? Math.min(86400 * 7, mins * 60) : 0,
       note: note.trim().slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
     });
 
@@ -128,6 +170,7 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
     setPhone('');
     setAmount('');
     setStationNumber(0);
+    setDurationMinutes('');
     setNote('');
   };
 
@@ -140,10 +183,12 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
     <div className="space-y-6">
       {/* Top Summary Row */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className={`${glassCard} p-4`}>
-          <div className="text-xs text-slate-600 dark:text-slate-400">جمع کل طلب مغازه (بدهی باز)</div>
+        <div className={`${glassCard} !border-amber-500/40 p-4`}>
+          <div className="text-xs font-semibold text-amber-700 dark:text-amber-300">
+            جمع کل بدهی تسویه‌نشده
+          </div>
           <div className="mt-1.5 flex items-baseline gap-2">
-            <span className="font-digits text-2xl font-bold text-amber-600 dark:text-amber-400">
+            <span className="font-digits text-2xl font-black text-amber-600 dark:text-amber-400">
               {formatToman(totalOpenDebt)}
             </span>
             <span className="text-xs text-slate-600 dark:text-slate-400">تومان</span>
@@ -194,10 +239,11 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
               />
             </label>
             <label className="block">
-              <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">نام خانوادگی</span>
+              <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
+                نام خانوادگی (اختیاری)
+              </span>
               <input
                 type="text"
-                required
                 maxLength={SCHEMA_LIMITS.LAST_NAME_MAX}
                 value={lastName}
                 onChange={(e) => setLastName(e.target.value)}
@@ -207,18 +253,36 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
             </label>
           </div>
 
-          <label className="block">
-            <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">شماره تلفن</span>
-            <input
-              type="tel"
-              required
-              maxLength={SCHEMA_LIMITS.PHONE_MAX}
-              value={phone}
-              onChange={(e) => setPhone(toEnglishDigits(e.target.value))}
-              placeholder="09123456789"
-              className={`w-full ${glassInput} px-3 py-2 text-xs font-digits`}
-            />
-          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
+                شماره تلفن (اختیاری)
+              </span>
+              <input
+                type="tel"
+                maxLength={SCHEMA_LIMITS.PHONE_MAX}
+                value={phone}
+                onChange={(e) => setPhone(toEnglishDigits(e.target.value))}
+                placeholder="09123456789"
+                className={`w-full ${glassInput} px-3 py-2 text-xs font-digits`}
+              />
+            </label>
+            <label className="block">
+              <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
+                مدت بازی (دقیقه، اختیاری)
+              </span>
+              <input
+                type="text"
+                inputMode="numeric"
+                value={durationMinutes}
+                onChange={(e) =>
+                  setDurationMinutes(toEnglishDigits(e.target.value).replace(/[^\d]/g, ''))
+                }
+                placeholder="مثلاً 60"
+                className={`w-full ${glassInput} px-3 py-2 text-xs font-digits`}
+              />
+            </label>
+          </div>
 
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
@@ -299,9 +363,9 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
             <div className="flex items-center gap-1 p-1 bg-slate-200/80 dark:bg-black/40 rounded-xl border border-slate-300/80 dark:border-white/10">
               {(
                 [
-                  { id: 'open', label: 'بدهکاران باز' },
-                  { id: 'paid', label: 'تسویه‌شده' },
                   { id: 'all', label: 'همه' },
+                  { id: 'open', label: 'تسویه‌نشده' },
+                  { id: 'paid', label: 'تسویه‌شده' },
                 ] as const
               ).map((tab) => (
                 <button
@@ -335,6 +399,10 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
               {filteredDebtors.map((d) => {
                 const isSettling = settlingId === d.id;
                 const isReminding = reminderId === d.id;
+                const isEditing = editingId === d.id;
+                const settledCard = d.settledCardId
+                  ? bankCards.find((c) => c.id === d.settledCardId)
+                  : null;
                 return (
                   <div
                     key={d.id}
@@ -346,15 +414,28 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                           <span>
                             {d.firstName} {d.lastName}
                           </span>
-                          <span className="text-slate-400 dark:text-slate-500">·</span>
-                          <span className="font-digits text-xs font-medium text-slate-700 dark:text-slate-300">
-                            {d.phone}
-                          </span>
+                          {d.phone ? (
+                            <>
+                              <span className="text-slate-400 dark:text-slate-500">·</span>
+                              <span className="font-digits text-xs font-medium text-slate-700 dark:text-slate-300">
+                                {d.phone}
+                              </span>
+                            </>
+                          ) : null}
                           {d.stationNumber > 0 ? (
                             <>
                               <span className="text-slate-400 dark:text-slate-500">·</span>
                               <span className="text-xs font-normal text-slate-600 dark:text-slate-400">
                                 دستگاه <span className="font-digits">{d.stationNumber}</span>
+                              </span>
+                            </>
+                          ) : null}
+                          {d.durationSeconds && d.durationSeconds > 0 ? (
+                            <>
+                              <span className="text-slate-400 dark:text-slate-500">·</span>
+                              <span className="inline-flex items-center gap-1 text-xs font-digits font-medium text-cyan-700 dark:text-cyan-300">
+                                <Clock className="w-3 h-3" />
+                                {formatDurationHMS(d.durationSeconds)}
                               </span>
                             </>
                           ) : null}
@@ -369,6 +450,18 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                           <span className="font-digits text-slate-800 dark:text-slate-200">
                             {d.jalaliTime}
                           </span>
+                          {d.status === 'paid' &&
+                          d.settledMethod &&
+                          d.settledMethod !== 'none' ? (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-emerald-700 dark:text-emerald-300 font-semibold">
+                                تسویه با {getPaymentMethodLabel(d.settledMethod)}
+                                {settledCard ? ` (${getCardShortLabel(settledCard)})` : ''}
+                                {d.settledRef ? ` · پیگیری: ${d.settledRef}` : ''}
+                              </span>
+                            </>
+                          ) : null}
                           {d.note ? (
                             <>
                               <span aria-hidden="true">·</span>
@@ -400,35 +493,73 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
 
                         {d.status !== 'paid' ? (
                           <>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (isReminding) {
-                                  setReminderId(null);
-                                } else {
-                                  setSettlingId(null);
-                                  setReminderId(d.id);
-                                  setCopiedReminderId(null);
-                                  setReminderText(
-                                    buildDebtReminderMessage({
-                                      firstName: d.firstName,
-                                      lastName: d.lastName,
-                                      amount: d.amount,
-                                      jalaliDate: d.jalaliDate,
-                                      note: d.note,
-                                    }),
-                                  );
-                                }
-                              }}
-                              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium transition-all active:scale-95 cursor-pointer ${
-                                isReminding
-                                  ? 'bg-sky-600/25 border-sky-500 text-sky-800 dark:text-sky-200'
-                                  : 'bg-sky-500/12 dark:bg-sky-600/15 hover:bg-sky-500/22 dark:hover:bg-sky-600/30 border-sky-500/35 text-sky-800 dark:text-sky-300'
-                              }`}
-                            >
-                              <MessageSquare className="w-3.5 h-3.5" />
-                              <span>یادآوری</span>
-                            </button>
+                            {onEditDebtor ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isEditing) {
+                                    setEditingId(null);
+                                  } else {
+                                    setReminderId(null);
+                                    setSettlingId(null);
+                                    setEditingId(d.id);
+                                    setEditFirstName(d.firstName);
+                                    setEditLastName(d.lastName || '');
+                                    setEditPhone(d.phone || '');
+                                    setEditAmount(String(d.amount));
+                                    setEditStationNumber(d.stationNumber);
+                                    setEditDurationMinutes(
+                                      d.durationSeconds && d.durationSeconds > 0
+                                        ? String(Math.round(d.durationSeconds / 60))
+                                        : '',
+                                    );
+                                    setEditNote(d.note || '');
+                                    setEditError('');
+                                  }
+                                }}
+                                title="ویرایش بدهکار"
+                                className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
+                                  isEditing
+                                    ? 'bg-amber-500/25 border-amber-500 text-amber-800 dark:text-amber-200'
+                                    : 'border-slate-300/60 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-amber-600 dark:hover:text-amber-300 hover:bg-amber-500/10'
+                                }`}
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </button>
+                            ) : null}
+
+                            {d.phone ? (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (isReminding) {
+                                    setReminderId(null);
+                                  } else {
+                                    setSettlingId(null);
+                                    setEditingId(null);
+                                    setReminderId(d.id);
+                                    setCopiedReminderId(null);
+                                    setReminderText(
+                                      buildDebtReminderMessage({
+                                        firstName: d.firstName,
+                                        lastName: d.lastName,
+                                        amount: d.amount,
+                                        jalaliDate: d.jalaliDate,
+                                        note: d.note,
+                                      }),
+                                    );
+                                  }
+                                }}
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-medium transition-all active:scale-95 cursor-pointer ${
+                                  isReminding
+                                    ? 'bg-sky-600/25 border-sky-500 text-sky-800 dark:text-sky-200'
+                                    : 'bg-sky-500/12 dark:bg-sky-600/15 hover:bg-sky-500/22 dark:hover:bg-sky-600/30 border-sky-500/35 text-sky-800 dark:text-sky-300'
+                                }`}
+                              >
+                                <MessageSquare className="w-3.5 h-3.5" />
+                                <span>یادآوری</span>
+                              </button>
+                            ) : null}
 
                             <button
                               type="button"
@@ -437,16 +568,18 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                                   setSettlingId(null);
                                 } else {
                                   setReminderId(null);
+                                  setEditingId(null);
                                   setSettlingId(d.id);
                                   setPartialAmount(String(d.amount));
                                   setSettleMethod('cash');
                                   setSettleRef('');
+                                  setSettleCardId(bankCards[0]?.id || '');
                                 }
                               }}
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/15 dark:bg-emerald-600/20 hover:bg-emerald-500/25 dark:hover:bg-emerald-600/35 border border-emerald-500/40 text-xs font-medium text-emerald-800 dark:text-emerald-300 transition-all active:scale-95 cursor-pointer"
                             >
                               <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>تسویه</span>
+                              <span>تسویه شد</span>
                             </button>
                           </>
                         ) : null}
@@ -461,6 +594,167 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                         </button>
                       </div>
                     </div>
+
+                    {isEditing && onEditDebtor ? (
+                      <div className="bg-amber-500/10 dark:bg-amber-950/20 border border-amber-500/35 rounded-xl p-3 space-y-2.5 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-amber-800 dark:text-amber-200">
+                            ویرایش اطلاعات بدهکار
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setEditingId(null)}
+                            className="p-1 rounded hover:bg-black/10 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          <input
+                            type="text"
+                            maxLength={SCHEMA_LIMITS.FIRST_NAME_MAX}
+                            value={editFirstName}
+                            onChange={(e) => setEditFirstName(e.target.value)}
+                            placeholder="نام"
+                            className={`${glassInput} px-2.5 py-1.5 text-xs`}
+                          />
+                          <input
+                            type="text"
+                            maxLength={SCHEMA_LIMITS.LAST_NAME_MAX}
+                            value={editLastName}
+                            onChange={(e) => setEditLastName(e.target.value)}
+                            placeholder="نام خانوادگی (اختیاری)"
+                            className={`${glassInput} px-2.5 py-1.5 text-xs`}
+                          />
+                          <input
+                            type="tel"
+                            maxLength={SCHEMA_LIMITS.PHONE_MAX}
+                            value={editPhone}
+                            onChange={(e) =>
+                              setEditPhone(toEnglishDigits(e.target.value))
+                            }
+                            placeholder="تلفن (اختیاری)"
+                            className={`${glassInput} px-2.5 py-1.5 text-xs font-digits`}
+                          />
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            value={editAmount}
+                            onChange={(e) =>
+                              setEditAmount(
+                                toEnglishDigits(e.target.value).replace(/[^\d]/g, ''),
+                              )
+                            }
+                            placeholder="مبلغ بدهی"
+                            className={`${glassInput} px-2.5 py-1.5 text-xs font-digits font-bold`}
+                          />
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          <select
+                            value={editStationNumber}
+                            onChange={(e) =>
+                              setEditStationNumber(
+                                Number(e.target.value) as 0 | 1 | 2 | 3 | 4,
+                              )
+                            }
+                            className={`${glassInput} px-2.5 py-1.5 text-xs`}
+                          >
+                            <option value={0} className="bg-white dark:bg-[#0f1724] text-slate-900 dark:text-white">عمومی / بوفه</option>
+                            <option value={1} className="bg-white dark:bg-[#0f1724] text-slate-900 dark:text-white">دستگاه 1</option>
+                            <option value={2} className="bg-white dark:bg-[#0f1724] text-slate-900 dark:text-white">دستگاه 2</option>
+                            <option value={3} className="bg-white dark:bg-[#0f1724] text-slate-900 dark:text-white">دستگاه 3</option>
+                            <option value={4} className="bg-white dark:bg-[#0f1724] text-slate-900 dark:text-white">دستگاه 4</option>
+                          </select>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            value={editDurationMinutes}
+                            onChange={(e) =>
+                              setEditDurationMinutes(
+                                toEnglishDigits(e.target.value).replace(/[^\d]/g, ''),
+                              )
+                            }
+                            placeholder="مدت بازی (دقیقه)"
+                            className={`${glassInput} px-2.5 py-1.5 text-xs font-digits`}
+                          />
+                          <input
+                            type="text"
+                            maxLength={SCHEMA_LIMITS.DEBTOR_NOTE_MAX}
+                            value={editNote}
+                            onChange={(e) => setEditNote(e.target.value)}
+                            placeholder="توضیحات"
+                            className={`col-span-2 ${glassInput} px-2.5 py-1.5 text-xs`}
+                          />
+                        </div>
+                        {editError ? (
+                          <div className="text-[11px] text-rose-600 dark:text-rose-300 font-semibold">
+                            {editError}
+                          </div>
+                        ) : null}
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={editSaving}
+                            onClick={async () => {
+                              const fn = editFirstName.trim();
+                              const nextAmt =
+                                Number(
+                                  toEnglishDigits(editAmount).replace(/[^\d]/g, ''),
+                                ) || 0;
+                              if (!fn) {
+                                setEditError('نام مشتری را وارد کنید.');
+                                return;
+                              }
+                              if (nextAmt <= 0 || nextAmt > SCHEMA_LIMITS.MAX_AMOUNT) {
+                                setEditError('مبلغ بدهی معتبر وارد کنید.');
+                                return;
+                              }
+                              const mins =
+                                Number(
+                                  toEnglishDigits(editDurationMinutes).replace(
+                                    /[^\d]/g,
+                                    '',
+                                  ),
+                                ) || 0;
+                              setEditSaving(true);
+                              setEditError('');
+                              try {
+                                await onEditDebtor(d.id, {
+                                  firstName: fn.slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
+                                  lastName: editLastName
+                                    .trim()
+                                    .slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
+                                  phone: toEnglishDigits(editPhone)
+                                    .trim()
+                                    .slice(0, SCHEMA_LIMITS.PHONE_MAX),
+                                  amount: nextAmt,
+                                  originalAmount: Math.max(d.originalAmount, nextAmt),
+                                  stationNumber: editStationNumber,
+                                  durationSeconds:
+                                    mins > 0 ? Math.min(86400 * 7, mins * 60) : 0,
+                                  note: editNote
+                                    .trim()
+                                    .slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+                                });
+                                setEditingId(null);
+                              } finally {
+                                setEditSaving(false);
+                              }
+                            }}
+                            className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            ذخیره تغییرات
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingId(null)}
+                            className="px-3 py-1.5 rounded-lg bg-slate-200/80 dark:bg-white/10 text-xs text-slate-700 dark:text-slate-200 cursor-pointer"
+                          >
+                            انصراف
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
 
                     {isReminding ? (
                       <div className="bg-sky-50/90 dark:bg-sky-950/25 border border-sky-400/35 dark:border-sky-500/30 rounded-xl p-3 space-y-2.5">
@@ -581,12 +875,23 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                                 ),
                               );
                               const cleanedRef =
+                                settleMethod === 'pos' ||
                                 settleMethod === 'card_to_card'
                                   ? toEnglishDigits(settleRef)
                                       .trim()
                                       .slice(0, SCHEMA_LIMITS.POS_REF_MAX)
                                   : '';
-                              await onSettleDebtor(d, pay, settleMethod, cleanedRef);
+                              const chosenCardId =
+                                settleMethod === 'card_to_card'
+                                  ? settleCardId || bankCards[0]?.id || ''
+                                  : '';
+                              await onSettleDebtor(
+                                d,
+                                pay,
+                                settleMethod,
+                                cleanedRef,
+                                chosenCardId || undefined,
+                              );
                               setSettlingId(null);
                               setSettleRef('');
                             }}
@@ -599,22 +904,51 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                           </button>
                         </div>
 
-                        {settleMethod === 'card_to_card' ? (
-                          <label className="block text-xs text-slate-700 dark:text-slate-300">
-                            <span className="block mb-1 text-[11px]">
-                              ۴ رقم آخر کارت یا شماره پیگیری (اختیاری)
-                            </span>
-                            <input
-                              type="text"
-                              value={settleRef}
-                              onChange={(e) =>
-                                setSettleRef(toEnglishDigits(e.target.value))
-                              }
-                              maxLength={SCHEMA_LIMITS.POS_REF_MAX}
-                              placeholder="مثلاً 6037 یا کد پیگیری کارت به کارت"
-                              className="w-full sm:max-w-xs bg-white/85 dark:bg-black/50 border border-slate-300/85 dark:border-white/15 rounded-lg px-2.5 py-1.5 text-xs font-digits text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
-                            />
-                          </label>
+                        {settleMethod === 'card_to_card' ||
+                        settleMethod === 'pos' ? (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            {settleMethod === 'card_to_card' &&
+                            bankCards.length > 0 ? (
+                              <label className="block text-xs text-slate-700 dark:text-slate-300">
+                                <span className="block mb-1 text-[11px]">
+                                  کارت بانکی مقصد
+                                </span>
+                                <select
+                                  value={settleCardId || bankCards[0]?.id || ''}
+                                  onChange={(e) => setSettleCardId(e.target.value)}
+                                  className="w-full bg-white/85 dark:bg-black/50 border border-slate-300/85 dark:border-white/15 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                                >
+                                  {bankCards.map((card) => (
+                                    <option
+                                      key={card.id}
+                                      value={card.id}
+                                      className="bg-white dark:bg-[#0f1724] text-slate-900 dark:text-white"
+                                    >
+                                      {card.label ? `${card.label} — ` : ''}
+                                      {formatCardNumber(card.cardNumber)}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            ) : null}
+                            <label className="block text-xs text-slate-700 dark:text-slate-300">
+                              <span className="block mb-1 text-[11px]">
+                                {settleMethod === 'pos'
+                                  ? 'شماره پیگیری پوز (اختیاری)'
+                                  : '۴ رقم آخر کارت یا شماره پیگیری (اختیاری)'}
+                              </span>
+                              <input
+                                type="text"
+                                value={settleRef}
+                                onChange={(e) =>
+                                  setSettleRef(toEnglishDigits(e.target.value))
+                                }
+                                maxLength={SCHEMA_LIMITS.POS_REF_MAX}
+                                placeholder="مثلاً 6037 یا کد پیگیری"
+                                className="w-full bg-white/85 dark:bg-black/50 border border-slate-300/85 dark:border-white/15 rounded-lg px-2.5 py-1.5 text-xs font-digits text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                              />
+                            </label>
+                          </div>
                         ) : null}
                       </div>
                     ) : null}

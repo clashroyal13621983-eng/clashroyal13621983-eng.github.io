@@ -48,6 +48,7 @@ import {
   db,
   googleProvider,
   handleFirestoreError,
+  isTransientNetworkError,
   OperationType,
 } from './firebase';
 import {
@@ -59,11 +60,13 @@ import {
   createDefaultCoPlayer,
   createInitialStations,
   DEFAULT_SHOP_SETTINGS,
+  DEFAULT_STATION_COLORS,
   SCHEMA_LIMITS,
   SHOP_ICON_PATH,
   SURFACE_THEMES,
   UI_FONT_EN_OPTIONS,
   UI_FONT_FA_OPTIONS,
+  getCardShortLabel,
   getPaymentMethodLabel,
   normalizePaymentMethod,
   type ActivityAlert,
@@ -107,8 +110,10 @@ import {
   isValidBrandFontId,
   isValidBrandSizeId,
   isValidColorMode,
+  isValidPrepaidMethod,
   isValidRoundingMode,
   isValidRoundingStep,
+  isValidStationTitleSize,
   isValidUiFontEn,
   isValidUiFontFa,
   migrateRatesAndFont,
@@ -120,6 +125,7 @@ import {
   readLocalJson,
   safeSetLocalStorage,
   sanitizeAlerts,
+  sanitizeBankCards,
   sanitizeBuffetCart,
   sanitizeBuffetPrices,
   sanitizeCoPlayer,
@@ -131,6 +137,7 @@ import {
   sanitizeExpenses,
   sanitizeSettings,
   sanitizeShiftClosings,
+  sanitizeStationColors,
   sanitizeStations,
   sanitizeTournaments,
   sanitizeTransactions,
@@ -138,19 +145,39 @@ import {
   type LastBackupRecord,
   type PersistedAppData,
 } from './utils/localPersistence';
-import { playActionChime, playEndAlarm, playWarningBeep } from './utils/sound';
+import {
+  announceFiveMinutesLeft,
+  announceTimeEnded,
+  isAudioAndSpeechUnlocked,
+  playActionChime,
+  playEndAlarm,
+  playWarningBeep,
+  unlockAudioAndSpeech,
+} from './utils/sound';
 import { getContrastTextColor, hexToRgba } from './utils/theme';
 import {
   isValidFirestoreDocId,
   syncWorkspaceCollectionsToCloud,
 } from './utils/cloudSyncHelpers';
+import {
+  DEFAULT_CLOUD_DEBOUNCE_MS,
+  cancelDebouncedWrite,
+  cancelDebouncedWritesByPrefix,
+  flushAllDebouncedWrites,
+  hasPendingDebouncedWrite,
+  scheduleDebouncedWrite,
+} from './utils/debouncedCloudSync';
 import { loadActiveFonts } from './utils/fontLoader';
-import { useNetworkDiagnostics } from './hooks/useNetworkDiagnostics';
+import {
+  useNetworkDiagnostics,
+  type SyncChannelKey,
+} from './hooks/useNetworkDiagnostics';
 import { ArenaBackdrop } from './components/ArenaBackdrop';
 import {
   ConsoleCard,
   computeCoPlayerMetrics,
   computeLiveSessionMetrics,
+  type PrepaymentPayload,
 } from './components/ConsoleCard';
 import type {
   CheckoutLoyaltyPayload,
@@ -240,6 +267,65 @@ function serializeCoPlayerPayload(cp?: CoPlayerState) {
   };
 }
 
+/**
+ * Strictly timestamp-based station payload for Firestore.
+ * Remaining/elapsed seconds are NEVER written to Firestore — every device
+ * calculates live countdowns locally from startTimeMs/targetEndTimeMs/pausedAtMs.
+ */
+function buildFirestoreStationDocPayload(ownerId: string, nextStation: StationState) {
+  return {
+    ownerId,
+    stationNumber: nextStation.stationNumber,
+    status: nextStation.status,
+    mode: nextStation.mode,
+    controllers: nextStation.controllers,
+    startTimeMs: nextStation.startTimeMs,
+    targetEndTimeMs: nextStation.targetEndTimeMs,
+    durationMinutes: nextStation.durationMinutes,
+    isPaused: nextStation.isPaused,
+    pausedAtMs: nextStation.pausedAtMs,
+    accumulatedPausedMs: nextStation.accumulatedPausedMs,
+    alarmSound: nextStation.alarmSound,
+    customerName: nextStation.customerName.slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+    roundingMode: isValidRoundingMode(nextStation.roundingMode)
+      ? nextStation.roundingMode
+      : 'none',
+    buffetAmount: Math.max(
+      0,
+      Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Number(nextStation.buffetAmount) || 0),
+    ),
+    buffetSummary: String(nextStation.buffetSummary || '').slice(
+      0,
+      SCHEMA_LIMITS.BUFFET_SUMMARY_MAX,
+    ),
+    extraRounds: Math.max(
+      0,
+      Math.min(999, Math.floor(Number(nextStation.extraRounds) || 0)),
+    ),
+    coPlayer: serializeCoPlayerPayload(nextStation.coPlayer),
+    prepaidAmount: Math.max(
+      0,
+      Math.min(
+        SCHEMA_LIMITS.MAX_AMOUNT,
+        Math.round(Number(nextStation.prepaidAmount) || 0),
+      ),
+    ),
+    prepaidMethod: isValidPrepaidMethod(nextStation.prepaidMethod)
+      ? nextStation.prepaidMethod
+      : 'none',
+    prepaidCashAmount: Math.max(
+      0,
+      Math.min(
+        SCHEMA_LIMITS.MAX_AMOUNT,
+        Math.round(Number(nextStation.prepaidCashAmount) || 0),
+      ),
+    ),
+    prepaidCardId: String(nextStation.prepaidCardId || '').slice(0, 64),
+    prepaidRef: String(nextStation.prepaidRef || '').slice(0, SCHEMA_LIMITS.POS_REF_MAX),
+    updatedAt: serverTimestamp(),
+  };
+}
+
 function getOrCreateLocalDeviceId(): string {
   if (typeof window === 'undefined') return 'dev_server';
   const existing = localStorage.getItem(LOCAL_KEYS.DEVICE_ID);
@@ -308,6 +394,7 @@ function buildFirestoreSettingsPayload(ownerId: string, src: ShopSettings) {
     posMode,
     posEndpoint: String(src.posEndpoint ?? '').slice(0, SCHEMA_LIMITS.POS_ENDPOINT_MAX),
     soundEnabled: Boolean(src.soundEnabled),
+    voiceAlertsEnabled: Boolean(src.voiceAlertsEnabled ?? true),
     themeColor: sanitizeColorHex(src.themeColor, DEFAULT_SHOP_SETTINGS.themeColor),
     surfaceTheme,
     backgroundId: normalizeBackgroundId(src.backgroundId),
@@ -348,6 +435,11 @@ function buildFirestoreSettingsPayload(ownerId: string, src: ShopSettings) {
         ),
       ),
     ),
+    stationColors: sanitizeStationColors(src.stationColors),
+    stationTitleSize: isValidStationTitleSize(src.stationTitleSize)
+      ? src.stationTitleSize
+      : DEFAULT_SHOP_SETTINGS.stationTitleSize || 'lg',
+    bankCards: sanitizeBankCards(src.bankCards),
     updatedAt: serverTimestamp(),
   };
 }
@@ -453,10 +545,67 @@ export default function App() {
   } | null>(null);
   const lastAlarmPingRef = useRef<Record<number, number>>({});
   const fiveMinBeepRef = useRef<Record<string, boolean>>({});
+  const voiceAnnouncedRef = useRef<Record<string, number>>((() => {
+    try {
+      const raw = localStorage.getItem(LOCAL_KEYS.VOICE_ANNOUNCED_FLAGS);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const now = Date.now();
+      const maxAgeMs = 48 * 60 * 60 * 1000;
+      const cleaned: Record<string, number> = {};
+      for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+        if (typeof v === 'number' && Number.isFinite(v) && now - v < maxAgeMs) {
+          cleaned[k] = v;
+        }
+      }
+      return cleaned;
+    } catch {
+      return {};
+    }
+  })());
+  const markVoiceAnnounced = useCallback((key: string) => {
+    const now = Date.now();
+    const maxAgeMs = 48 * 60 * 60 * 1000;
+    const next: Record<string, number> = {};
+    for (const [k, v] of Object.entries(voiceAnnouncedRef.current)) {
+      if (now - v < maxAgeMs) next[k] = v;
+    }
+    next[key] = now;
+    const entries = Object.entries(next);
+    if (entries.length > 200) {
+      entries.sort((a, b) => a[1] - b[1]);
+      for (let i = 0; i < entries.length - 200; i++) {
+        delete next[entries[i][0]];
+      }
+    }
+    voiceAnnouncedRef.current = next;
+    safeSetLocalStorage(LOCAL_KEYS.VOICE_ANNOUNCED_FLAGS, JSON.stringify(next));
+  }, []);
+  useEffect(() => {
+    const unlock = () => {
+      unlockAudioAndSpeech();
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+      window.removeEventListener('touchstart', unlock);
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true, once: true });
+    window.addEventListener('keydown', unlock, { passive: true, once: true });
+    window.addEventListener('touchstart', unlock, { passive: true, once: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+      window.removeEventListener('touchstart', unlock);
+    };
+  }, []);
   const autoOpenedAlarmRef = useRef<Record<string, boolean>>({});
   const migratedUidRef = useRef<string | null>(null);
   const settingsRef = useRef<ShopSettings>(settings);
   const stationsRef = useRef<StationState[]>(stations);
+  const transactionsRef = useRef<TransactionRecord[]>(transactions);
+  const debtorsRef = useRef<DebtorRecord[]>(debtors);
+  const alertsRef = useRef<ActivityAlert[]>(alerts);
+  const waitlistRef = useRef<WaitlistEntry[]>(waitlist);
   const customersRef = useRef<CustomerRecord[]>(customers);
   const creditLedgerRef = useRef<CreditLedgerEntry[]>(creditLedger);
   const buffetPriceOverridesRef = useRef<Record<string, number>>(buffetPriceOverrides);
@@ -524,6 +673,22 @@ export default function App() {
   }, [stations]);
 
   useEffect(() => {
+    transactionsRef.current = transactions;
+  }, [transactions]);
+
+  useEffect(() => {
+    debtorsRef.current = debtors;
+  }, [debtors]);
+
+  useEffect(() => {
+    alertsRef.current = alerts;
+  }, [alerts]);
+
+  useEffect(() => {
+    waitlistRef.current = waitlist;
+  }, [waitlist]);
+
+  useEffect(() => {
     customersRef.current = customers;
   }, [customers]);
 
@@ -534,6 +699,26 @@ export default function App() {
   useEffect(() => {
     buffetPriceOverridesRef.current = buffetPriceOverrides;
   }, [buffetPriceOverrides]);
+
+  // Flush any queued debounced Firestore writes before tab hide/switch or page unload
+  useEffect(() => {
+    const flushNow = () => {
+      void flushAllDebouncedWrites();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        flushNow();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('pagehide', flushNow);
+    window.addEventListener('beforeunload', flushNow);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('pagehide', flushNow);
+      window.removeEventListener('beforeunload', flushNow);
+    };
+  }, []);
 
   // Recover from IndexedDB on startup if any LocalStorage key was cleared or overflowed
   useEffect(() => {
@@ -900,6 +1085,15 @@ export default function App() {
     ...networkDiagnostics
   } = useNetworkDiagnostics({ activeWorkspaceId, authReady });
   const isOnline = networkDiagnostics.isOnline;
+  const topSyncStatus: 'synced' | 'syncing' | 'offline' =
+    !isOnline ||
+    networkDiagnostics.cloudState === 'offline_cached' ||
+    networkDiagnostics.cloudState === 'error' ||
+    networkDiagnostics.cloudState === 'disconnected'
+      ? 'offline'
+      : networkDiagnostics.cloudState === 'syncing'
+        ? 'syncing'
+        : 'synced';
 
   // One-time safe migration of local data when first connecting own cloud workspace
   useEffect(() => {
@@ -918,30 +1112,10 @@ export default function App() {
             (s) => s.status !== 'idle' || (s.buffetAmount ?? 0) > 0,
           );
           for (const st of activeLocalStations) {
-            await setDoc(doc(db, 'workspaces', uid, 'stations', String(st.stationNumber)), {
-              ownerId: uid,
-              stationNumber: st.stationNumber,
-              status: st.status,
-              mode: st.mode,
-              controllers: st.controllers,
-              startTimeMs: st.startTimeMs,
-              targetEndTimeMs: st.targetEndTimeMs,
-              durationMinutes: st.durationMinutes,
-              isPaused: st.isPaused,
-              pausedAtMs: st.pausedAtMs,
-              accumulatedPausedMs: st.accumulatedPausedMs,
-              alarmSound: st.alarmSound,
-              customerName: st.customerName.slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
-              roundingMode: isValidRoundingMode(st.roundingMode) ? st.roundingMode : 'none',
-              buffetAmount: Math.max(0, Number(st.buffetAmount) || 0),
-              buffetSummary: String(st.buffetSummary || '').slice(
-                0,
-                SCHEMA_LIMITS.BUFFET_SUMMARY_MAX,
-              ),
-              extraRounds: Math.max(0, Math.min(999, Math.floor(Number(st.extraRounds) || 0))),
-              coPlayer: serializeCoPlayerPayload(st.coPlayer),
-              updatedAt: serverTimestamp(),
-            });
+            await setDoc(
+              doc(db, 'workspaces', uid, 'stations', String(st.stationNumber)),
+              buildFirestoreStationDocPayload(uid, st),
+            );
           }
 
           await syncWorkspaceCollectionsToCloud({
@@ -960,6 +1134,10 @@ export default function App() {
           });
         }
       } catch (err) {
+        if (isTransientNetworkError(err)) {
+          migratedUidRef.current = null;
+          return;
+        }
         handleFirestoreError(err, OperationType.WRITE, `workspaces/${uid}/config/settings`);
       }
     })();
@@ -969,6 +1147,19 @@ export default function App() {
 
   useEffect(() => {
     if (!authReady || !activeWorkspaceId) return;
+
+    const handleSnapshotError = (
+      channel: SyncChannelKey,
+      err: unknown,
+      op: OperationType,
+      path: string,
+    ) => {
+      recordChannelError(channel, err);
+      if (isTransientNetworkError(err)) {
+        return;
+      }
+      handleFirestoreError(err, op, path);
+    };
 
     const settingsPath = `workspaces/${activeWorkspaceId}/config/settings`;
     const unsubSettings = onSnapshot(
@@ -1004,6 +1195,7 @@ export default function App() {
             posMode: d.posMode ?? 'manual',
             posEndpoint: String(d.posEndpoint ?? ''),
             soundEnabled: Boolean(d.soundEnabled ?? true),
+            voiceAlertsEnabled: Boolean(d.voiceAlertsEnabled ?? true),
             themeColor: String(d.themeColor || DEFAULT_SHOP_SETTINGS.themeColor),
             surfaceTheme: (d.surfaceTheme || DEFAULT_SHOP_SETTINGS.surfaceTheme) as SurfaceThemeId,
             backgroundId: normalizeBackgroundId(d.backgroundId),
@@ -1047,7 +1239,16 @@ export default function App() {
                 ),
               ),
             ),
+            stationColors: sanitizeStationColors(d.stationColors),
+            stationTitleSize: isValidStationTitleSize(d.stationTitleSize)
+              ? d.stationTitleSize
+              : DEFAULT_SHOP_SETTINGS.stationTitleSize || 'lg',
+            bankCards: sanitizeBankCards(d.bankCards),
           };
+          if (hasPendingDebouncedWrite('settings')) {
+            return;
+          }
+          settingsRef.current = nextSettings;
           setSettings(nextSettings);
 
           const hasLegacyAnimBg =
@@ -1061,8 +1262,7 @@ export default function App() {
         }
       },
       (err) => {
-        recordChannelError('settings', err);
-        handleFirestoreError(err, OperationType.GET, settingsPath);
+        handleSnapshotError('settings', err, OperationType.GET, settingsPath);
       },
     );
 
@@ -1103,14 +1303,47 @@ export default function App() {
               buffetSummary: String(d.buffetSummary || ''),
               extraRounds: Math.max(0, Math.min(999, Math.floor(Number(d.extraRounds) || 0))),
               coPlayer: sanitizeCoPlayer(d.coPlayer),
+              prepaidAmount: Math.max(
+                0,
+                Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(d.prepaidAmount) || 0)),
+              ),
+              prepaidMethod: isValidPrepaidMethod(d.prepaidMethod)
+                ? d.prepaidMethod
+                : 'none',
+              prepaidCashAmount: Math.max(
+                0,
+                Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(d.prepaidCashAmount) || 0)),
+              ),
+              prepaidCardId: String(d.prepaidCardId || '').slice(0, 64),
+              prepaidRef: String(d.prepaidRef || '').slice(0, SCHEMA_LIMITS.POS_REF_MAX),
             };
           }
         });
+        if (
+          snap.metadata.fromCache &&
+          snap.docs.length === 0 &&
+          stationsRef.current.some(
+            (s) =>
+              s.status !== 'idle' ||
+              (s.buffetAmount ?? 0) > 0 ||
+              (s.prepaidAmount ?? 0) > 0 ||
+              s.coPlayer?.status !== 'idle',
+          )
+        ) {
+          return;
+        }
+        const currentLocal = stationsRef.current;
+        for (const num of [1, 2, 3, 4] as const) {
+          if (hasPendingDebouncedWrite(`station:${num}`)) {
+            const localSt = currentLocal.find((s) => s.stationNumber === num);
+            if (localSt) base[num - 1] = localSt;
+          }
+        }
+        stationsRef.current = base;
         setStations(base);
       },
       (err) => {
-        recordChannelError('stations', err);
-        handleFirestoreError(err, OperationType.LIST, stationsPath);
+        handleSnapshotError('stations', err, OperationType.LIST, stationsPath);
       },
     );
 
@@ -1147,14 +1380,20 @@ export default function App() {
             jalaliMonth: String(d.jalaliMonth || ''),
             jalaliTime: String(d.jalaliTime || ''),
             note: String(d.note || ''),
+            cardId: typeof d.cardId === 'string' ? d.cardId.slice(0, 64) : undefined,
+            cardLabel:
+              typeof d.cardLabel === 'string' ? d.cardLabel.slice(0, 60) : undefined,
+            adjustmentAmount:
+              typeof d.adjustmentAmount === 'number' && Number.isFinite(d.adjustmentAmount)
+                ? Math.round(d.adjustmentAmount)
+                : undefined,
           };
         });
         list.sort((a, b) => b.endTimeMs - a.endTimeMs);
         setTransactions(list);
       },
       (err) => {
-        recordChannelError('transactions', err);
-        handleFirestoreError(err, OperationType.LIST, txPath);
+        handleSnapshotError('transactions', err, OperationType.LIST, txPath);
       },
     );
 
@@ -1183,6 +1422,24 @@ export default function App() {
             jalaliTime: String(d.jalaliTime || ''),
             status: d.status || 'unpaid',
             note: String(d.note || ''),
+            durationSeconds:
+              typeof d.durationSeconds === 'number' && Number.isFinite(d.durationSeconds)
+                ? Math.max(0, Math.round(d.durationSeconds))
+                : undefined,
+            settledMethod:
+              d.settledMethod === 'cash' ||
+              d.settledMethod === 'pos' ||
+              d.settledMethod === 'card_to_card'
+                ? d.settledMethod
+                : undefined,
+            settledCardId:
+              typeof d.settledCardId === 'string' && d.settledCardId
+                ? d.settledCardId.slice(0, 64)
+                : undefined,
+            settledRef:
+              typeof d.settledRef === 'string' && d.settledRef
+                ? d.settledRef.slice(0, SCHEMA_LIMITS.POS_REF_MAX)
+                : undefined,
           };
         });
         list.sort((a, b) =>
@@ -1193,8 +1450,7 @@ export default function App() {
         setDebtors(list);
       },
       (err) => {
-        recordChannelError('debtors', err);
-        handleFirestoreError(err, OperationType.LIST, debtorsPath);
+        handleSnapshotError('debtors', err, OperationType.LIST, debtorsPath);
       },
     );
 
@@ -1278,8 +1534,7 @@ export default function App() {
         }
       },
       (err) => {
-        recordChannelError('alerts', err);
-        handleFirestoreError(err, OperationType.LIST, alertsPath);
+        handleSnapshotError('alerts', err, OperationType.LIST, alertsPath);
       },
     );
 
@@ -1327,8 +1582,7 @@ export default function App() {
         setCoffeeOrders(list);
       },
       (err) => {
-        recordChannelError('coffeeOrders', err);
-        handleFirestoreError(err, OperationType.LIST, coffeePath);
+        handleSnapshotError('coffeeOrders', err, OperationType.LIST, coffeePath);
       },
     );
 
@@ -1346,8 +1600,7 @@ export default function App() {
         setWaitlist(sanitizeWaitlist(raw));
       },
       (err) => {
-        recordChannelError('waitlist', err);
-        handleFirestoreError(err, OperationType.LIST, waitlistPath);
+        handleSnapshotError('waitlist', err, OperationType.LIST, waitlistPath);
       },
     );
 
@@ -1365,8 +1618,7 @@ export default function App() {
         setCustomers(sanitizeCustomers(raw));
       },
       (err) => {
-        recordChannelError('customers', err);
-        handleFirestoreError(err, OperationType.LIST, customersPath);
+        handleSnapshotError('customers', err, OperationType.LIST, customersPath);
       },
     );
 
@@ -1384,8 +1636,7 @@ export default function App() {
         setExpenses(sanitizeExpenses(raw));
       },
       (err) => {
-        recordChannelError('expenses', err);
-        handleFirestoreError(err, OperationType.LIST, expensesPath);
+        handleSnapshotError('expenses', err, OperationType.LIST, expensesPath);
       },
     );
 
@@ -1403,8 +1654,7 @@ export default function App() {
         setShiftClosings(sanitizeShiftClosings(raw));
       },
       (err) => {
-        recordChannelError('shiftClosings', err);
-        handleFirestoreError(err, OperationType.LIST, shiftsPath);
+        handleSnapshotError('shiftClosings', err, OperationType.LIST, shiftsPath);
       },
     );
 
@@ -1422,8 +1672,7 @@ export default function App() {
         setTournaments(sanitizeTournaments(raw));
       },
       (err) => {
-        recordChannelError('tournaments', err);
-        handleFirestoreError(err, OperationType.LIST, tournamentsPath);
+        handleSnapshotError('tournaments', err, OperationType.LIST, tournamentsPath);
       },
     );
 
@@ -1441,8 +1690,7 @@ export default function App() {
         setCreditLedger(sanitizeCreditLedger(raw));
       },
       (err) => {
-        recordChannelError('creditLedger', err);
-        handleFirestoreError(err, OperationType.LIST, creditLedgerPath);
+        handleSnapshotError('creditLedger', err, OperationType.LIST, creditLedgerPath);
       },
     );
 
@@ -1460,11 +1708,17 @@ export default function App() {
         snap.docs.forEach((docSnap) => {
           raw[docSnap.id] = docSnap.data()?.price;
         });
-        setBuffetPriceOverrides(sanitizeBuffetPrices(raw));
+        const merged = sanitizeBuffetPrices(raw);
+        for (const [itemId, localPrice] of Object.entries(buffetPriceOverridesRef.current)) {
+          if (hasPendingDebouncedWrite(`buffetPrice:${itemId}`)) {
+            merged[itemId] = localPrice;
+          }
+        }
+        buffetPriceOverridesRef.current = merged;
+        setBuffetPriceOverrides(merged);
       },
       (err) => {
-        recordChannelError('buffetPrices', err);
-        handleFirestoreError(err, OperationType.LIST, buffetPricesPath);
+        handleSnapshotError('buffetPrices', err, OperationType.LIST, buffetPricesPath);
       },
     );
 
@@ -1486,63 +1740,50 @@ export default function App() {
   }, [authReady, activeWorkspaceId, localDeviceId, recordChannelSnapshot, recordChannelError]);
 
   const buildFirestoreStationPayload = useCallback(
-    (ownerId: string, nextStation: StationState) => ({
-      ownerId,
-      stationNumber: nextStation.stationNumber,
-      status: nextStation.status,
-      mode: nextStation.mode,
-      controllers: nextStation.controllers,
-      startTimeMs: nextStation.startTimeMs,
-      targetEndTimeMs: nextStation.targetEndTimeMs,
-      durationMinutes: nextStation.durationMinutes,
-      isPaused: nextStation.isPaused,
-      pausedAtMs: nextStation.pausedAtMs,
-      accumulatedPausedMs: nextStation.accumulatedPausedMs,
-      alarmSound: nextStation.alarmSound,
-      customerName: nextStation.customerName.slice(
-        0,
-        SCHEMA_LIMITS.CUSTOMER_NAME_MAX,
-      ),
-      roundingMode: isValidRoundingMode(nextStation.roundingMode)
-        ? nextStation.roundingMode
-        : 'none',
-      buffetAmount: Math.max(
-        0,
-        Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Number(nextStation.buffetAmount) || 0),
-      ),
-      buffetSummary: String(nextStation.buffetSummary || '').slice(
-        0,
-        SCHEMA_LIMITS.BUFFET_SUMMARY_MAX,
-      ),
-      extraRounds: Math.max(
-        0,
-        Math.min(999, Math.floor(Number(nextStation.extraRounds) || 0)),
-      ),
-      coPlayer: serializeCoPlayerPayload(nextStation.coPlayer),
-      updatedAt: serverTimestamp(),
-    }),
+    (ownerId: string, nextStation: StationState) =>
+      buildFirestoreStationDocPayload(ownerId, nextStation),
     [],
   );
 
   const persistStation = useCallback(
-    async (nextStation: StationState) => {
-      setStations((prev) =>
-        prev.map((s) =>
-          s.stationNumber === nextStation.stationNumber ? nextStation : s,
-        ),
+    (nextStation: StationState, options?: { immediate?: boolean }) => {
+      // Optimistic LocalStorage-first update (0ms UI latency, safe offline & across rapid refreshes)
+      const nextStations = stationsRef.current.map((s) =>
+        s.stationNumber === nextStation.stationNumber ? nextStation : s,
       );
+      stationsRef.current = nextStations;
+      setStations(nextStations);
+      persistDualJson(LOCAL_KEYS.STATIONS, nextStations);
 
-      if (!activeWorkspaceId) return;
+      if (!activeWorkspaceId) return Promise.resolve();
       const stationId = String(nextStation.stationNumber);
+      const debounceKey = `station:${stationId}`;
       const path = `workspaces/${activeWorkspaceId}/stations/${stationId}`;
-      try {
-        await setDoc(
-          doc(db, 'workspaces', activeWorkspaceId, 'stations', stationId),
-          buildFirestoreStationPayload(activeWorkspaceId, nextStation),
-        );
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, path);
+
+      const writeToCloud = async () => {
+        try {
+          await setDoc(
+            doc(db, 'workspaces', activeWorkspaceId, 'stations', stationId),
+            buildFirestoreStationPayload(activeWorkspaceId, nextStation),
+          );
+        } catch (err) {
+          if (isTransientNetworkError(err)) {
+            return;
+          }
+          handleFirestoreError(err, OperationType.WRITE, path);
+        }
+      };
+
+      if (options?.immediate) {
+        cancelDebouncedWrite(debounceKey);
+        void writeToCloud().catch(() => {
+          // Error already formatted and logged by handleFirestoreError
+        });
+        return Promise.resolve();
       }
+
+      scheduleDebouncedWrite(debounceKey, writeToCloud, DEFAULT_CLOUD_DEBOUNCE_MS);
+      return Promise.resolve();
     },
     [activeWorkspaceId, buildFirestoreStationPayload],
   );
@@ -1567,9 +1808,27 @@ export default function App() {
             fiveMinBeepRef.current[warnKey] = true;
             if (settings.soundEnabled) playWarningBeep();
           }
+          const voiceWarnKey = `voice:warn5:p1:${st.startTimeMs}:${st.targetEndTimeMs}`;
+          if (!voiceAnnouncedRef.current[voiceWarnKey]) {
+            if (settings.voiceAlertsEnabled === false) {
+              markVoiceAnnounced(voiceWarnKey);
+            } else if (isAudioAndSpeechUnlocked()) {
+              markVoiceAnnounced(voiceWarnKey);
+              announceFiveMinutesLeft(st.stationNumber, false);
+            }
+          }
         } else if (remMs <= 0) {
           if (settings.soundEnabled) {
             playEndAlarm(st.alarmSound);
+          }
+          const voiceEndKey = `voice:end:p1:${st.startTimeMs}:${st.targetEndTimeMs}`;
+          if (!voiceAnnouncedRef.current[voiceEndKey]) {
+            if (settings.voiceAlertsEnabled === false) {
+              markVoiceAnnounced(voiceEndKey);
+            } else if (isAudioAndSpeechUnlocked()) {
+              markVoiceAnnounced(voiceEndKey);
+              announceTimeEnded(st.stationNumber, false);
+            }
           }
           lastAlarmPingRef.current[st.stationNumber] = nowMs;
           nextSt = { ...nextSt, status: 'alarm' };
@@ -1613,9 +1872,27 @@ export default function App() {
             fiveMinBeepRef.current[coWarnKey] = true;
             if (settings.soundEnabled) playWarningBeep();
           }
+          const coVoiceWarnKey = `voice:warn5:p2:${cp.startTimeMs}:${cp.targetEndTimeMs}`;
+          if (!voiceAnnouncedRef.current[coVoiceWarnKey]) {
+            if (settings.voiceAlertsEnabled === false) {
+              markVoiceAnnounced(coVoiceWarnKey);
+            } else if (isAudioAndSpeechUnlocked()) {
+              markVoiceAnnounced(coVoiceWarnKey);
+              announceFiveMinutesLeft(st.stationNumber, true);
+            }
+          }
         } else if (coRemMs <= 0) {
           if (settings.soundEnabled) {
             playEndAlarm(st.alarmSound);
+          }
+          const coVoiceEndKey = `voice:end:p2:${cp.startTimeMs}:${cp.targetEndTimeMs}`;
+          if (!voiceAnnouncedRef.current[coVoiceEndKey]) {
+            if (settings.voiceAlertsEnabled === false) {
+              markVoiceAnnounced(coVoiceEndKey);
+            } else if (isAudioAndSpeechUnlocked()) {
+              markVoiceAnnounced(coVoiceEndKey);
+              announceTimeEnded(st.stationNumber, true);
+            }
           }
           lastAlarmPingRef.current[100 + st.stationNumber] = nowMs;
           nextSt = {
@@ -1633,10 +1910,10 @@ export default function App() {
       }
 
       if (changed) {
-        void persistStation(nextSt);
+        void persistStation(nextSt, { immediate: true });
       }
     });
-  }, [nowMs, stations, settings, checkoutReq, persistStation]);
+  }, [nowMs, stations, settings, checkoutReq, persistStation, markVoiceAnnounced]);
 
   const handleSignIn = async () => {
     setAuthError(null);
@@ -1668,6 +1945,7 @@ export default function App() {
   const executeSignOut = async () => {
     setAuthBusy(true);
     try {
+      await flushAllDebouncedWrites();
       await signOut(auth);
       setManagerUnlocked(false);
     } finally {
@@ -1724,29 +2002,36 @@ export default function App() {
       };
       seenAlertIdsRef.current.add(alertId);
 
+      // Optimistic LocalStorage-first alert logging
+      const nextAlerts = [entry, ...alertsRef.current].slice(0, 120);
+      alertsRef.current = nextAlerts;
+      setAlerts(nextAlerts);
+      persistDualJson(LOCAL_KEYS.ALERTS, nextAlerts);
+
       if (!activeWorkspaceId) {
-        setAlerts((prev) => [entry, ...prev].slice(0, 120));
         return entry;
       }
 
       const path = `workspaces/${activeWorkspaceId}/alerts/${alertId}`;
-      try {
-        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'alerts', alertId), {
-          ownerId: activeWorkspaceId,
-          deviceId: entry.deviceId,
-          deviceLabel: entry.deviceLabel,
-          stationNumber: entry.stationNumber,
-          category: entry.category,
-          actionTitle: entry.actionTitle,
-          details: entry.details,
-          jalaliDate: entry.jalaliDate,
-          jalaliTime: entry.jalaliTime,
-          createdAtMs: entry.createdAtMs,
-          createdAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
+      void setDoc(doc(db, 'workspaces', activeWorkspaceId, 'alerts', alertId), {
+        ownerId: activeWorkspaceId,
+        deviceId: entry.deviceId,
+        deviceLabel: entry.deviceLabel,
+        stationNumber: entry.stationNumber,
+        category: entry.category,
+        actionTitle: entry.actionTitle,
+        details: entry.details,
+        jalaliDate: entry.jalaliDate,
+        jalaliTime: entry.jalaliTime,
+        createdAtMs: entry.createdAtMs,
+        createdAt: serverTimestamp(),
+      }).catch((err) => {
+        try {
+          handleFirestoreError(err, OperationType.CREATE, path);
+        } catch {
+          // Already logged by handleFirestoreError
+        }
+      });
       return entry;
     },
     [activeWorkspaceId, localDeviceId, localDeviceLabel],
@@ -1756,25 +2041,33 @@ export default function App() {
     async (stationNumber: 1 | 2 | 3 | 4) => {
       const st = stations.find((s) => s.stationNumber === stationNumber);
       if (!st) return;
-      await persistStation({
-        stationNumber,
-        status: 'idle',
-        mode: 'timed',
-        controllers: st.controllers,
-        startTimeMs: 0,
-        targetEndTimeMs: 0,
-        durationMinutes: 60,
-        isPaused: false,
-        pausedAtMs: 0,
-        accumulatedPausedMs: 0,
-        alarmSound: st.alarmSound,
-        customerName: '',
-        roundingMode: 'none',
-        buffetAmount: 0,
-        buffetSummary: '',
-        extraRounds: 0,
-        coPlayer: createDefaultCoPlayer(),
-      });
+      await persistStation(
+        {
+          stationNumber,
+          status: 'idle',
+          mode: 'timed',
+          controllers: st.controllers,
+          startTimeMs: 0,
+          targetEndTimeMs: 0,
+          durationMinutes: 60,
+          isPaused: false,
+          pausedAtMs: 0,
+          accumulatedPausedMs: 0,
+          alarmSound: st.alarmSound,
+          customerName: '',
+          roundingMode: 'none',
+          buffetAmount: 0,
+          buffetSummary: '',
+          extraRounds: 0,
+          coPlayer: createDefaultCoPlayer(),
+          prepaidAmount: 0,
+          prepaidMethod: 'none',
+          prepaidCashAmount: 0,
+          prepaidCardId: '',
+          prepaidRef: '',
+        },
+        { immediate: true },
+      );
     },
     [stations, persistStation],
   );
@@ -1841,6 +2134,11 @@ export default function App() {
           buffetSummary: '',
           extraRounds: 0,
           coPlayer: createDefaultCoPlayer(),
+          prepaidAmount: 0,
+          prepaidMethod: 'none',
+          prepaidCashAmount: 0,
+          prepaidCardId: '',
+          prepaidRef: '',
         };
 
         // Migrate warning & alarm dedupe markers so timers continue without false re-alerts
@@ -1907,27 +2205,31 @@ export default function App() {
         }
 
         if (activeWorkspaceId) {
+          cancelDebouncedWrite(`station:${fromNumber}`);
+          cancelDebouncedWrite(`station:${toNumber}`);
           const path = `workspaces/${activeWorkspaceId}/stations`;
-          try {
-            const batch = writeBatch(db);
-            batch.set(
-              doc(db, 'workspaces', activeWorkspaceId, 'stations', String(toNumber)),
-              buildFirestoreStationPayload(activeWorkspaceId, nextTarget),
-            );
-            batch.set(
-              doc(
-                db,
-                'workspaces',
-                activeWorkspaceId,
-                'stations',
-                String(fromNumber),
-              ),
-              buildFirestoreStationPayload(activeWorkspaceId, nextSource),
-            );
-            await batch.commit();
-          } catch (err) {
-            handleFirestoreError(err, OperationType.WRITE, path);
-          }
+          const batch = writeBatch(db);
+          batch.set(
+            doc(db, 'workspaces', activeWorkspaceId, 'stations', String(toNumber)),
+            buildFirestoreStationPayload(activeWorkspaceId, nextTarget),
+          );
+          batch.set(
+            doc(
+              db,
+              'workspaces',
+              activeWorkspaceId,
+              'stations',
+              String(fromNumber),
+            ),
+            buildFirestoreStationPayload(activeWorkspaceId, nextSource),
+          );
+          void batch.commit().catch((err) => {
+            try {
+              handleFirestoreError(err, OperationType.WRITE, path);
+            } catch {
+              // Already logged by handleFirestoreError
+            }
+          });
         }
 
         const customerTag = source.customerName.trim()
@@ -1952,6 +2254,7 @@ export default function App() {
     controllers: ControllerCount,
     durationMinutes: number,
     customerName: string,
+    prepayment?: PrepaymentPayload,
   ) => {
     const existing = stations.find((s) => s.stationNumber === stationNumber);
     // Double-start guard: prevent restarting an already active console
@@ -1961,25 +2264,121 @@ export default function App() {
       mode === 'open' ? 0 : startMs + durationMinutes * 60 * 1000;
     if (settings.soundEnabled) playActionChime('start');
 
-    await persistStation({
-      stationNumber,
-      status: 'running',
-      mode,
-      controllers,
-      startTimeMs: startMs,
-      targetEndTimeMs,
-      durationMinutes: mode === 'open' ? 0 : durationMinutes,
-      isPaused: false,
-      pausedAtMs: 0,
-      accumulatedPausedMs: 0,
-      alarmSound: existing?.alarmSound || 'whistle',
-      customerName,
-      roundingMode: 'none',
-      buffetAmount: existing?.buffetAmount ?? 0,
-      buffetSummary: existing?.buffetSummary ?? '',
-      extraRounds: 0,
-      coPlayer: existing?.coPlayer || createDefaultCoPlayer(),
-    });
+    const safePrepaidAmt = prepayment
+      ? Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(prepayment.amount)))
+      : 0;
+    const hasPrepay = Boolean(prepayment && safePrepaidAmt > 0 && prepayment.method !== 'none');
+    const prepayMethod = hasPrepay && prepayment ? prepayment.method : 'none';
+    const prepayCash = hasPrepay && prepayment ? Math.max(0, Math.min(safePrepaidAmt, Math.round(prepayment.cashAmount))) : 0;
+    const prepayCardId = hasPrepay && prepayment?.cardId ? prepayment.cardId.slice(0, 64) : '';
+    const prepayRef = hasPrepay && prepayment?.posRef ? toEnglishDigits(prepayment.posRef).trim().slice(0, SCHEMA_LIMITS.POS_REF_MAX) : '';
+
+    await persistStation(
+      {
+        stationNumber,
+        status: 'running',
+        mode,
+        controllers,
+        startTimeMs: startMs,
+        targetEndTimeMs,
+        durationMinutes: mode === 'open' ? 0 : durationMinutes,
+        isPaused: false,
+        pausedAtMs: 0,
+        accumulatedPausedMs: 0,
+        alarmSound: existing?.alarmSound || 'whistle',
+        customerName,
+        roundingMode: 'none',
+        buffetAmount: existing?.buffetAmount ?? 0,
+        buffetSummary: existing?.buffetSummary ?? '',
+        extraRounds: 0,
+        coPlayer: existing?.coPlayer || createDefaultCoPlayer(),
+        prepaidAmount: safePrepaidAmt,
+        prepaidMethod: prepayMethod,
+        prepaidCashAmount: prepayCash,
+        prepaidCardId: prepayCardId,
+        prepaidRef: prepayRef,
+      },
+      { immediate: true },
+    );
+
+    if (hasPrepay && prepayment) {
+      const nowStamp = getJalaliStamp(new Date(startMs));
+      const matchedCard = prepayCardId
+        ? (settingsRef.current.bankCards || []).find((c) => c.id === prepayCardId)
+        : undefined;
+      const cardMeta = matchedCard
+        ? { cardId: matchedCard.id, cardLabel: getCardShortLabel(matchedCard) }
+        : {};
+      const customerTag = customerName.trim() ? ` (${customerName.trim()})` : '';
+      const baseNote = `پیش‌پرداخت دستگاه ${stationNumber}${customerTag}`.slice(
+        0,
+        SCHEMA_LIMITS.TX_NOTE_MAX,
+      );
+
+      if (prepayMethod === 'mixed_cash_pos' || prepayMethod === 'mixed_cash_card') {
+        const secondMethod: PaymentMethod =
+          prepayMethod === 'mixed_cash_pos' ? 'pos' : 'card_to_card';
+        const secondAmt = Math.max(0, safePrepaidAmt - prepayCash);
+        if (prepayCash > 0) {
+          await createTransaction({
+            stationNumber,
+            type: 'session',
+            controllers,
+            mode,
+            startTimeMs: startMs,
+            endTimeMs: startMs,
+            durationSeconds: 0,
+            amount: prepayCash,
+            paymentMethod: 'cash',
+            posRef: '',
+            jalaliDate: nowStamp.jalaliDate,
+            jalaliMonth: nowStamp.jalaliMonth,
+            jalaliTime: nowStamp.jalaliTime,
+            note: `${baseNote} | نقدی`.slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+          });
+        }
+        if (secondAmt > 0) {
+          await createTransaction({
+            stationNumber,
+            type: 'session',
+            controllers,
+            mode,
+            startTimeMs: startMs,
+            endTimeMs: startMs,
+            durationSeconds: 0,
+            amount: secondAmt,
+            paymentMethod: secondMethod,
+            posRef: prepayRef,
+            jalaliDate: nowStamp.jalaliDate,
+            jalaliMonth: nowStamp.jalaliMonth,
+            jalaliTime: nowStamp.jalaliTime,
+            note: `${baseNote} | ${getPaymentMethodLabel(secondMethod)}`.slice(
+              0,
+              SCHEMA_LIMITS.TX_NOTE_MAX,
+            ),
+            ...(secondMethod === 'card_to_card' ? cardMeta : {}),
+          });
+        }
+      } else if (prepayMethod !== 'none') {
+        await createTransaction({
+          stationNumber,
+          type: 'session',
+          controllers,
+          mode,
+          startTimeMs: startMs,
+          endTimeMs: startMs,
+          durationSeconds: 0,
+          amount: safePrepaidAmt,
+          paymentMethod: prepayMethod,
+          posRef: prepayMethod === 'cash' ? '' : prepayRef,
+          jalaliDate: nowStamp.jalaliDate,
+          jalaliMonth: nowStamp.jalaliMonth,
+          jalaliTime: nowStamp.jalaliTime,
+          note: baseNote,
+          ...(prepayMethod === 'card_to_card' ? cardMeta : {}),
+        });
+      }
+    }
 
     void recordActivityAlert({
       stationNumber,
@@ -1990,7 +2389,7 @@ export default function App() {
           : `شروع زمان مشخص (${durationMinutes} دقیقه)`,
       details: `دستگاه ${stationNumber} با ${controllers} دسته${
         customerName.trim() ? ` برای «${customerName.trim()}»` : ''
-      } روشن شد`,
+      }${hasPrepay ? ` (پیش‌پرداخت: ${formatToman(safePrepaidAmt)} ت)` : ''} روشن شد`,
     });
   };
 
@@ -2087,7 +2486,7 @@ export default function App() {
     stationNumber: 1 | 2 | 3 | 4,
     addMinutes: number,
   ) => {
-    const st = stations.find((s) => s.stationNumber === stationNumber);
+    const st = stationsRef.current.find((s) => s.stationNumber === stationNumber);
     if (!st || st.status === 'idle' || st.mode !== 'timed') return;
     const referenceNow =
       st.isPaused && st.pausedAtMs > 0 ? st.pausedAtMs : Date.now();
@@ -2231,7 +2630,7 @@ export default function App() {
     stationNumber: 1 | 2 | 3 | 4,
     addMinutes: number,
   ) => {
-    const st = stations.find((s) => s.stationNumber === stationNumber);
+    const st = stationsRef.current.find((s) => s.stationNumber === stationNumber);
     if (!st || st.coPlayer.status === 'idle' || st.coPlayer.mode !== 'timed') return;
     const cp = st.coPlayer;
     const referenceNow = cp.isPaused && cp.pausedAtMs > 0 ? cp.pausedAtMs : Date.now();
@@ -2278,33 +2677,45 @@ export default function App() {
     tx: Omit<TransactionRecord, 'id'>,
   ): Promise<void> => {
     const txId = `tx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const nextRecord: TransactionRecord = { id: txId, ...tx };
+    const nextTransactions = [nextRecord, ...transactionsRef.current];
+    transactionsRef.current = nextTransactions;
+    setTransactions(nextTransactions);
+    persistDualJson(LOCAL_KEYS.TRANSACTIONS, nextTransactions);
+
     if (!activeWorkspaceId) {
-      setTransactions((prev) => [{ id: txId, ...tx }, ...prev]);
       return;
     }
     const path = `workspaces/${activeWorkspaceId}/transactions/${txId}`;
-    try {
-      await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'transactions', txId), {
-        ownerId: activeWorkspaceId,
-        stationNumber: tx.stationNumber,
-        type: tx.type,
-        controllers: tx.controllers,
-        mode: tx.mode,
-        startTimeMs: tx.startTimeMs,
-        endTimeMs: tx.endTimeMs,
-        durationSeconds: tx.durationSeconds,
-        amount: tx.amount,
-        paymentMethod: tx.paymentMethod,
-        posRef: tx.posRef.slice(0, SCHEMA_LIMITS.POS_REF_MAX),
-        jalaliDate: tx.jalaliDate,
-        jalaliMonth: tx.jalaliMonth,
-        jalaliTime: tx.jalaliTime,
-        note: tx.note.slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
-        createdAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, path);
-    }
+    void setDoc(doc(db, 'workspaces', activeWorkspaceId, 'transactions', txId), {
+      ownerId: activeWorkspaceId,
+      stationNumber: tx.stationNumber,
+      type: tx.type,
+      controllers: tx.controllers,
+      mode: tx.mode,
+      startTimeMs: tx.startTimeMs,
+      endTimeMs: tx.endTimeMs,
+      durationSeconds: tx.durationSeconds,
+      amount: tx.amount,
+      paymentMethod: tx.paymentMethod,
+      posRef: tx.posRef.slice(0, SCHEMA_LIMITS.POS_REF_MAX),
+      jalaliDate: tx.jalaliDate,
+      jalaliMonth: tx.jalaliMonth,
+      jalaliTime: tx.jalaliTime,
+      note: tx.note.slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+      ...(tx.cardId ? { cardId: tx.cardId.slice(0, 64) } : {}),
+      ...(tx.cardLabel ? { cardLabel: tx.cardLabel.slice(0, 60) } : {}),
+      ...(typeof tx.adjustmentAmount === 'number' && tx.adjustmentAmount !== 0
+        ? { adjustmentAmount: Math.round(tx.adjustmentAmount) }
+        : {}),
+      createdAt: serverTimestamp(),
+    }).catch((err) => {
+      try {
+        handleFirestoreError(err, OperationType.CREATE, path);
+      } catch {
+        // Already logged by handleFirestoreError
+      }
+    });
   };
 
   const accrueCustomerLoyalty = async (params: {
@@ -2349,37 +2760,40 @@ export default function App() {
         existing.freeHoursRedeemed + (params.redeemedFreeHour ? 1 : 0),
       );
 
-      setCustomers((prev) =>
-        prev.map((c) =>
-          c.id === existing.id
-            ? {
-                ...c,
-                visitsCount: nextVisits,
-                totalPlayedMinutes: nextTotalPlayed,
-                loyaltyMinutes: nextLoyalty,
-                totalSpent: nextTotalSpent,
-                freeHoursRedeemed: nextFreeRedeemed,
-                lastVisitJalali: stamp.jalaliDate,
-              }
-            : c,
-        ),
+      const nextCustomers = customersRef.current.map((c) =>
+        c.id === existing.id
+          ? {
+              ...c,
+              visitsCount: nextVisits,
+              totalPlayedMinutes: nextTotalPlayed,
+              loyaltyMinutes: nextLoyalty,
+              totalSpent: nextTotalSpent,
+              freeHoursRedeemed: nextFreeRedeemed,
+              lastVisitJalali: stamp.jalaliDate,
+            }
+          : c,
       );
+      customersRef.current = nextCustomers;
+      setCustomers(nextCustomers);
+      persistDualJson(LOCAL_KEYS.CUSTOMERS, nextCustomers.slice(0, 300));
 
       if (activeWorkspaceId) {
         const path = `workspaces/${activeWorkspaceId}/customers/${existing.id}`;
-        try {
-          await updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', existing.id), {
-            visitsCount: nextVisits,
-            totalPlayedMinutes: nextTotalPlayed,
-            loyaltyMinutes: nextLoyalty,
-            totalSpent: nextTotalSpent,
-            freeHoursRedeemed: nextFreeRedeemed,
-            lastVisitJalali: stamp.jalaliDate,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, path);
-        }
+        void updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', existing.id), {
+          visitsCount: nextVisits,
+          totalPlayedMinutes: nextTotalPlayed,
+          loyaltyMinutes: nextLoyalty,
+          totalSpent: nextTotalSpent,
+          freeHoursRedeemed: nextFreeRedeemed,
+          lastVisitJalali: stamp.jalaliDate,
+          updatedAt: serverTimestamp(),
+        }).catch((err) => {
+          try {
+            handleFirestoreError(err, OperationType.UPDATE, path);
+          } catch {
+            // Already logged by handleFirestoreError
+          }
+        });
       }
       return existing.id;
     }
@@ -2410,32 +2824,36 @@ export default function App() {
         lastVisitJalali: stamp.jalaliDate,
         createdAtMs: nowEpoch,
       };
-      customersRef.current = [record, ...customersRef.current];
-      setCustomers((prev) => [record, ...prev]);
+      const nextCustomers = [record, ...customersRef.current];
+      customersRef.current = nextCustomers;
+      setCustomers(nextCustomers);
+      persistDualJson(LOCAL_KEYS.CUSTOMERS, nextCustomers.slice(0, 300));
       if (activeWorkspaceId) {
         const path = `workspaces/${activeWorkspaceId}/customers/${customerId}`;
-        try {
-          await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId), {
-            ownerId: activeWorkspaceId,
-            name: record.name,
-            phone: record.phone,
-            parentPhone: '',
-            accountBalance: 0,
-            visitsCount: record.visitsCount,
-            totalPlayedMinutes: record.totalPlayedMinutes,
-            loyaltyMinutes: record.loyaltyMinutes,
-            totalSpent: record.totalSpent,
-            freeHoursRedeemed: record.freeHoursRedeemed,
-            defaultDiscountPercent: record.defaultDiscountPercent,
-            note: record.note,
-            lastVisitJalali: record.lastVisitJalali,
-            createdAtMs: record.createdAtMs,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, path);
-        }
+        void setDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId), {
+          ownerId: activeWorkspaceId,
+          name: record.name,
+          phone: record.phone,
+          parentPhone: '',
+          accountBalance: 0,
+          visitsCount: record.visitsCount,
+          totalPlayedMinutes: record.totalPlayedMinutes,
+          loyaltyMinutes: record.loyaltyMinutes,
+          totalSpent: record.totalSpent,
+          freeHoursRedeemed: record.freeHoursRedeemed,
+          defaultDiscountPercent: record.defaultDiscountPercent,
+          note: record.note,
+          lastVisitJalali: record.lastVisitJalali,
+          createdAtMs: record.createdAtMs,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }).catch((err) => {
+          try {
+            handleFirestoreError(err, OperationType.CREATE, path);
+          } catch {
+            // Already logged by handleFirestoreError
+          }
+        });
       }
       return customerId;
     }
@@ -2449,11 +2867,15 @@ export default function App() {
       finalAmount: number;
       elapsedSeconds: number;
       posRef: string;
+      cardId?: string;
+      cardLabel?: string;
+      adjustmentAmount?: number;
       note: string;
     } & CheckoutLoyaltyPayload,
   ) => {
     const now = new Date();
     const stamp = getJalaliStamp(now);
+    const prepaidAmt = Math.max(0, Number(params.station.prepaidAmount) || 0);
     await createTransaction({
       stationNumber: params.station.stationNumber,
       type: 'session',
@@ -2468,7 +2890,16 @@ export default function App() {
       jalaliDate: stamp.jalaliDate,
       jalaliMonth: stamp.jalaliMonth,
       jalaliTime: stamp.jalaliTime,
-      note: params.note,
+      note:
+        params.finalAmount === 0 && prepaidAmt > 0 && !params.note
+          ? 'تسویه کامل با پیش‌پرداخت قبلی'
+          : params.note,
+      ...(params.method === 'card_to_card' && params.cardId
+        ? { cardId: params.cardId, cardLabel: params.cardLabel || '' }
+        : {}),
+      ...(params.adjustmentAmount
+        ? { adjustmentAmount: params.adjustmentAmount }
+        : {}),
     });
 
     await accrueCustomerLoyalty({
@@ -2536,6 +2967,11 @@ export default function App() {
       buffetSummary: '',
       extraRounds: 0,
       coPlayer: createDefaultCoPlayer(),
+      prepaidAmount: 0,
+      prepaidMethod: 'none',
+      prepaidCashAmount: 0,
+      prepaidCardId: '',
+      prepaidRef: '',
     };
 
     const baseNote = params.note.trim();
@@ -2558,6 +2994,12 @@ export default function App() {
         0,
         SCHEMA_LIMITS.TX_NOTE_MAX,
       ),
+      ...(leg.method === 'card_to_card' && params.cardId
+        ? { cardId: params.cardId, cardLabel: params.cardLabel || '' }
+        : {}),
+      ...(idx === 0 && params.adjustmentAmount
+        ? { adjustmentAmount: params.adjustmentAmount }
+        : {}),
     }));
 
     const newDebtorRecord: DebtorRecord | null =
@@ -2580,17 +3022,28 @@ export default function App() {
           }
         : null;
 
-    if (!activeWorkspaceId) {
-      if (newTxRecords.length > 0) {
-        setTransactions((prev) => [...newTxRecords, ...prev]);
-      }
-      if (newDebtorRecord) {
-        setDebtors((prev) => [newDebtorRecord, ...prev]);
-      }
-      setStations((prev) =>
-        prev.map((s) => (s.stationNumber === stationNum ? idleStation : s)),
-      );
-    } else {
+    // Optimistic LocalStorage-first commit so checkout feels instant even offline
+    cancelDebouncedWrite(`station:${stationNum}`);
+    if (newTxRecords.length > 0) {
+      const nextTransactions = [...newTxRecords, ...transactionsRef.current];
+      transactionsRef.current = nextTransactions;
+      setTransactions(nextTransactions);
+      persistDualJson(LOCAL_KEYS.TRANSACTIONS, nextTransactions);
+    }
+    if (newDebtorRecord) {
+      const nextDebtors = [newDebtorRecord, ...debtorsRef.current];
+      debtorsRef.current = nextDebtors;
+      setDebtors(nextDebtors);
+      persistDualJson(LOCAL_KEYS.DEBTORS, nextDebtors);
+    }
+    const nextStations = stationsRef.current.map((s) =>
+      s.stationNumber === stationNum ? idleStation : s,
+    );
+    stationsRef.current = nextStations;
+    setStations(nextStations);
+    persistDualJson(LOCAL_KEYS.STATIONS, nextStations);
+
+    if (activeWorkspaceId) {
       const batch = writeBatch(db);
       for (const tx of newTxRecords) {
         batch.set(doc(db, 'workspaces', activeWorkspaceId, 'transactions', tx.id), {
@@ -2609,6 +3062,11 @@ export default function App() {
           jalaliMonth: tx.jalaliMonth,
           jalaliTime: tx.jalaliTime,
           note: tx.note,
+          ...(tx.cardId ? { cardId: tx.cardId.slice(0, 64) } : {}),
+          ...(tx.cardLabel ? { cardLabel: tx.cardLabel.slice(0, 60) } : {}),
+          ...(typeof tx.adjustmentAmount === 'number' && tx.adjustmentAmount !== 0
+            ? { adjustmentAmount: Math.round(tx.adjustmentAmount) }
+            : {}),
           createdAt: serverTimestamp(),
         });
       }
@@ -2621,6 +3079,7 @@ export default function App() {
           amount: newDebtorRecord.amount,
           originalAmount: newDebtorRecord.originalAmount,
           stationNumber: newDebtorRecord.stationNumber,
+          durationSeconds: Math.max(0, Math.round(params.elapsedSeconds || 0)),
           jalaliDate: newDebtorRecord.jalaliDate,
           jalaliTime: newDebtorRecord.jalaliTime,
           status: newDebtorRecord.status,
@@ -2633,19 +3092,17 @@ export default function App() {
         doc(db, 'workspaces', activeWorkspaceId, 'stations', String(stationNum)),
         buildFirestoreStationPayload(activeWorkspaceId, idleStation),
       );
-      try {
-        await batch.commit();
-        setStations((prev) =>
-          prev.map((s) => (s.stationNumber === stationNum ? idleStation : s)),
-        );
-      } catch (err) {
-        handleFirestoreError(
-          err,
-          OperationType.WRITE,
-          `workspaces/${activeWorkspaceId}/split-checkout`,
-        );
-        throw err;
-      }
+      void batch.commit().catch((err) => {
+        try {
+          handleFirestoreError(
+            err,
+            OperationType.WRITE,
+            `workspaces/${activeWorkspaceId}/split-checkout`,
+          );
+        } catch {
+          // Already logged by handleFirestoreError
+        }
+      });
     }
 
     const paidTotal = legs.reduce((sum, l) => sum + l.amount, 0);
@@ -2700,51 +3157,58 @@ export default function App() {
       phone: string;
       amount: number;
       stationNumber: 0 | 1 | 2 | 3 | 4;
+      durationSeconds?: number;
       note: string;
     },
     silentAlert = false,
   ) => {
     const stamp = getJalaliStamp(new Date());
     const debtorId = `deb_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const safeDuration = Math.max(0, Math.min(86400 * 7, Math.round(params.durationSeconds || 0)));
 
-    if (!activeWorkspaceId) {
-      setDebtors((prev) => [
-        {
-          id: debtorId,
-          firstName: params.firstName,
-          lastName: params.lastName,
-          phone: params.phone,
-          amount: params.amount,
-          originalAmount: params.amount,
-          stationNumber: params.stationNumber,
-          jalaliDate: stamp.jalaliDate,
-          jalaliTime: stamp.jalaliTime,
-          status: 'unpaid',
-          note: params.note,
-        },
-        ...prev,
-      ]);
-    } else {
+    const nextRecord: DebtorRecord = {
+      id: debtorId,
+      firstName: params.firstName,
+      lastName: params.lastName,
+      phone: params.phone,
+      amount: params.amount,
+      originalAmount: params.amount,
+      stationNumber: params.stationNumber,
+      durationSeconds: safeDuration || undefined,
+      jalaliDate: stamp.jalaliDate,
+      jalaliTime: stamp.jalaliTime,
+      status: 'unpaid',
+      note: params.note,
+    };
+    const nextDebtors = [nextRecord, ...debtorsRef.current];
+    debtorsRef.current = nextDebtors;
+    setDebtors(nextDebtors);
+    persistDualJson(LOCAL_KEYS.DEBTORS, nextDebtors);
+
+    if (activeWorkspaceId) {
       const path = `workspaces/${activeWorkspaceId}/debtors/${debtorId}`;
-      try {
-        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'debtors', debtorId), {
-          ownerId: activeWorkspaceId,
-          firstName: params.firstName.slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
-          lastName: params.lastName.slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
-          phone: toEnglishDigits(params.phone).slice(0, SCHEMA_LIMITS.PHONE_MAX),
-          amount: params.amount,
-          originalAmount: params.amount,
-          stationNumber: params.stationNumber,
-          jalaliDate: stamp.jalaliDate,
-          jalaliTime: stamp.jalaliTime,
-          status: 'unpaid',
-          note: params.note.slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
+      void setDoc(doc(db, 'workspaces', activeWorkspaceId, 'debtors', debtorId), {
+        ownerId: activeWorkspaceId,
+        firstName: params.firstName.slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
+        lastName: params.lastName.slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
+        phone: toEnglishDigits(params.phone).slice(0, SCHEMA_LIMITS.PHONE_MAX),
+        amount: params.amount,
+        originalAmount: params.amount,
+        stationNumber: params.stationNumber,
+        ...(safeDuration > 0 ? { durationSeconds: safeDuration } : {}),
+        jalaliDate: stamp.jalaliDate,
+        jalaliTime: stamp.jalaliTime,
+        status: 'unpaid',
+        note: params.note.slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch((err) => {
+        try {
+          handleFirestoreError(err, OperationType.CREATE, path);
+        } catch {
+          // Already logged by handleFirestoreError
+        }
+      });
     }
 
     if (!silentAlert) {
@@ -2757,6 +3221,75 @@ export default function App() {
     }
   };
 
+  const handleEditDebtor = async (
+    debtorId: string,
+    updates: {
+      firstName: string;
+      lastName: string;
+      phone: string;
+      amount: number;
+      originalAmount: number;
+      stationNumber: 0 | 1 | 2 | 3 | 4;
+      durationSeconds: number;
+      note: string;
+    },
+  ) => {
+    const cleanFirst = updates.firstName.trim().slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX);
+    const cleanLast = updates.lastName.trim().slice(0, SCHEMA_LIMITS.LAST_NAME_MAX);
+    const cleanPhone = toEnglishDigits(updates.phone).trim().slice(0, SCHEMA_LIMITS.PHONE_MAX);
+    const cleanAmt = Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(updates.amount)));
+    const cleanOrig = Math.max(cleanAmt, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(updates.originalAmount)));
+    const cleanDur = Math.max(0, Math.min(86400 * 7, Math.round(updates.durationSeconds || 0)));
+    const cleanNote = updates.note.trim().slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX);
+
+    const nextDebtors = debtorsRef.current.map((d) =>
+      d.id === debtorId
+        ? {
+            ...d,
+            firstName: cleanFirst,
+            lastName: cleanLast,
+            phone: cleanPhone,
+            amount: cleanAmt,
+            originalAmount: cleanOrig,
+            stationNumber: updates.stationNumber,
+            durationSeconds: cleanDur,
+            note: cleanNote,
+          }
+        : d,
+    );
+    debtorsRef.current = nextDebtors;
+    setDebtors(nextDebtors);
+    persistDualJson(LOCAL_KEYS.DEBTORS, nextDebtors);
+
+    if (activeWorkspaceId) {
+      const path = `workspaces/${activeWorkspaceId}/debtors/${debtorId}`;
+      void updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'debtors', debtorId), {
+        firstName: cleanFirst,
+        lastName: cleanLast,
+        phone: cleanPhone,
+        amount: cleanAmt,
+        originalAmount: cleanOrig,
+        stationNumber: updates.stationNumber,
+        durationSeconds: cleanDur,
+        note: cleanNote,
+        updatedAt: serverTimestamp(),
+      }).catch((err) => {
+        try {
+          handleFirestoreError(err, OperationType.UPDATE, path);
+        } catch {
+          // Already logged by handleFirestoreError
+        }
+      });
+    }
+
+    void recordActivityAlert({
+      stationNumber: updates.stationNumber,
+      category: 'debtor',
+      actionTitle: `ویرایش پرونده بدهکار (${cleanFirst} ${cleanLast})`,
+      details: `مبلغ به ${formatToman(cleanAmt)} تومان به‌روزرسانی شد`,
+    });
+  };
+
   const handleConfirmDebtorFromStation = async (
     params: {
       station: StationState;
@@ -2764,9 +3297,11 @@ export default function App() {
       lastName: string;
       phone: string;
       amount: number;
+      elapsedSeconds?: number;
       note: string;
     } & CheckoutLoyaltyPayload,
   ) => {
+    const elapsedSecs = params.elapsedSeconds ?? checkoutReq?.elapsedSeconds ?? 0;
     await handleAddDebtor(
       {
         firstName: params.firstName,
@@ -2774,6 +3309,7 @@ export default function App() {
         phone: params.phone,
         amount: params.amount,
         stationNumber: params.station.stationNumber,
+        durationSeconds: elapsedSecs,
         note: params.note,
       },
       true,
@@ -2783,7 +3319,7 @@ export default function App() {
       customerName: params.station.customerName,
       customerPhone: params.customerPhone || params.phone,
       saveNewCustomer: params.saveNewCustomer,
-      elapsedSeconds: checkoutReq?.elapsedSeconds ?? 0,
+      elapsedSeconds: elapsedSecs,
       spentAmount: 0,
       redeemedFreeHour: params.redeemedFreeHour,
     });
@@ -2818,36 +3354,56 @@ export default function App() {
     paidAmount: number,
     method: PaymentMethod,
     posRef = '',
+    cardId = '',
   ) => {
     const remaining = Math.max(0, debtor.amount - paidAmount);
-    const nextStatus = remaining === 0 ? 'paid' : 'partial';
+    const nextStatus: 'paid' | 'partial' = remaining === 0 ? 'paid' : 'partial';
     const now = new Date();
     const stamp = getJalaliStamp(now);
     const cleanedRef =
       method === 'pos' || method === 'card_to_card'
         ? toEnglishDigits(posRef).trim().slice(0, SCHEMA_LIMITS.POS_REF_MAX)
         : '';
+    const matchedCard =
+      method === 'card_to_card' && cardId
+        ? (settingsRef.current.bankCards || []).find((c) => c.id === cardId)
+        : undefined;
+    const settledCardId = matchedCard?.id || '';
+    const settledCardLabel = matchedCard ? getCardShortLabel(matchedCard) : '';
 
-    if (!activeWorkspaceId) {
-      setDebtors((prev) =>
-        prev.map((d) =>
-          d.id === debtor.id
-            ? { ...d, amount: remaining, status: nextStatus }
-            : d,
-        ),
-      );
-    } else {
+    const nextDebtors = debtorsRef.current.map((d) =>
+      d.id === debtor.id
+        ? {
+            ...d,
+            amount: remaining,
+            status: nextStatus,
+            settledMethod: method,
+            settledCardId: settledCardId || undefined,
+            settledRef: cleanedRef || undefined,
+          }
+        : d,
+    );
+    debtorsRef.current = nextDebtors;
+    setDebtors(nextDebtors);
+    persistDualJson(LOCAL_KEYS.DEBTORS, nextDebtors);
+
+    if (activeWorkspaceId) {
       const path = `workspaces/${activeWorkspaceId}/debtors/${debtor.id}`;
-      try {
-        await updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'debtors', debtor.id), {
-          amount: remaining,
-          status: nextStatus,
-          note: debtor.note,
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.UPDATE, path);
-      }
+      void updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'debtors', debtor.id), {
+        amount: remaining,
+        status: nextStatus,
+        note: debtor.note,
+        settledMethod: method,
+        settledCardId,
+        settledRef: cleanedRef,
+        updatedAt: serverTimestamp(),
+      }).catch((err) => {
+        try {
+          handleFirestoreError(err, OperationType.UPDATE, path);
+        } catch {
+          // Already logged by handleFirestoreError
+        }
+      });
     }
 
     await createTransaction({
@@ -2864,7 +3420,10 @@ export default function App() {
       jalaliDate: stamp.jalaliDate,
       jalaliMonth: stamp.jalaliMonth,
       jalaliTime: stamp.jalaliTime,
-      note: `تسویه بدهی ${debtor.firstName} ${debtor.lastName}`,
+      note: `تسویه بدهی ${debtor.firstName} ${debtor.lastName}`.trim(),
+      ...(settledCardId
+        ? { cardId: settledCardId, cardLabel: settledCardLabel }
+        : {}),
     });
 
     void recordActivityAlert({
@@ -2876,16 +3435,22 @@ export default function App() {
   };
 
   const handleDeleteDebtor = async (debtorId: string) => {
-    const target = debtors.find((d) => d.id === debtorId);
-    if (!activeWorkspaceId) {
-      setDebtors((prev) => prev.filter((d) => d.id !== debtorId));
-    } else {
+    const target = debtorsRef.current.find((d) => d.id === debtorId);
+    const nextDebtors = debtorsRef.current.filter((d) => d.id !== debtorId);
+    debtorsRef.current = nextDebtors;
+    setDebtors(nextDebtors);
+    persistDualJson(LOCAL_KEYS.DEBTORS, nextDebtors);
+    if (activeWorkspaceId) {
       const path = `workspaces/${activeWorkspaceId}/debtors/${debtorId}`;
-      try {
-        await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'debtors', debtorId));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      }
+      void deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'debtors', debtorId)).catch(
+        (err) => {
+          try {
+            handleFirestoreError(err, OperationType.DELETE, path);
+          } catch {
+            // Already logged by handleFirestoreError
+          }
+        },
+      );
     }
     void recordActivityAlert({
       stationNumber: target?.stationNumber ?? 0,
@@ -2897,17 +3462,91 @@ export default function App() {
     });
   };
 
-  const handleDeleteTransaction = async (txId: string) => {
+  const handleUpdateTransaction = async (
+    txId: string,
+    updates: {
+      amount: number;
+      posRef: string;
+      cardId: string;
+      cardLabel: string;
+      note: string;
+    },
+  ) => {
     const target = transactions.find((t) => t.id === txId);
-    if (!activeWorkspaceId) {
-      setTransactions((prev) => prev.filter((t) => t.id !== txId));
-    } else {
+    const cleanAmt = Math.max(
+      0,
+      Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(updates.amount || 0)),
+    );
+    const cleanRef = toEnglishDigits(updates.posRef || '')
+      .trim()
+      .slice(0, SCHEMA_LIMITS.POS_REF_MAX);
+    const cleanCardId = String(updates.cardId || '').slice(0, 64);
+    const cleanCardLabel = String(updates.cardLabel || '').slice(0, 60);
+    const cleanNote = String(updates.note || '')
+      .trim()
+      .slice(0, SCHEMA_LIMITS.TX_NOTE_MAX);
+
+    const nextTransactions = transactionsRef.current.map((t) =>
+      t.id === txId
+        ? {
+            ...t,
+            amount: cleanAmt,
+            posRef: cleanRef,
+            cardId: cleanCardId,
+            cardLabel: cleanCardLabel,
+            note: cleanNote,
+          }
+        : t,
+    );
+    transactionsRef.current = nextTransactions;
+    setTransactions(nextTransactions);
+    persistDualJson(LOCAL_KEYS.TRANSACTIONS, nextTransactions);
+
+    if (activeWorkspaceId) {
       const path = `workspaces/${activeWorkspaceId}/transactions/${txId}`;
-      try {
-        await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'transactions', txId));
-      } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, path);
-      }
+      void updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'transactions', txId), {
+        amount: cleanAmt,
+        posRef: cleanRef,
+        cardId: cleanCardId,
+        cardLabel: cleanCardLabel,
+        note: cleanNote,
+        updatedAt: serverTimestamp(),
+      }).catch((err) => {
+        try {
+          handleFirestoreError(err, OperationType.UPDATE, path);
+        } catch {
+          // Already logged by handleFirestoreError
+        }
+      });
+    }
+
+    void recordActivityAlert({
+      stationNumber: target?.stationNumber ?? 0,
+      category: 'transaction',
+      actionTitle: 'ویرایش دستی تراکنش پوز/کارت',
+      details: target
+        ? `مبلغ از ${formatToman(target.amount)} به ${formatToman(cleanAmt)} تومان ویرایش شد`
+        : `مبلغ به ${formatToman(cleanAmt)} تومان ویرایش شد`,
+    });
+  };
+
+  const handleDeleteTransaction = async (txId: string) => {
+    const target = transactionsRef.current.find((t) => t.id === txId);
+    const nextTransactions = transactionsRef.current.filter((t) => t.id !== txId);
+    transactionsRef.current = nextTransactions;
+    setTransactions(nextTransactions);
+    persistDualJson(LOCAL_KEYS.TRANSACTIONS, nextTransactions);
+    if (activeWorkspaceId) {
+      const path = `workspaces/${activeWorkspaceId}/transactions/${txId}`;
+      void deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'transactions', txId)).catch(
+        (err) => {
+          try {
+            handleFirestoreError(err, OperationType.DELETE, path);
+          } catch {
+            // Already logged by handleFirestoreError
+          }
+        },
+      );
     }
     void recordActivityAlert({
       stationNumber: target?.stationNumber ?? 0,
@@ -2919,18 +3558,32 @@ export default function App() {
     });
   };
 
-  const handleSaveSettings = async (next: ShopSettings) => {
-    const prev = settings;
+  const handleSaveSettings = async (next: ShopSettings, immediate = false) => {
+    const prev = settingsRef.current;
+    // Optimistic LocalStorage-first save (instant on UI and survives reload immediately)
+    settingsRef.current = next;
     setSettings(next);
+    persistDualJson(LOCAL_KEYS.SETTINGS, next);
+
     if (activeWorkspaceId) {
       const path = `workspaces/${activeWorkspaceId}/config/settings`;
-      try {
-        await setDoc(
-          doc(db, 'workspaces', activeWorkspaceId, 'config', 'settings'),
-          buildFirestoreSettingsPayload(activeWorkspaceId, next),
-        );
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, path);
+      const writeSettings = async () => {
+        try {
+          await setDoc(
+            doc(db, 'workspaces', activeWorkspaceId, 'config', 'settings'),
+            buildFirestoreSettingsPayload(activeWorkspaceId, next),
+          );
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, path);
+        }
+      };
+      if (immediate) {
+        cancelDebouncedWrite('settings');
+        void writeSettings().catch(() => {
+          // Already logged by handleFirestoreError
+        });
+      } else {
+        scheduleDebouncedWrite('settings', writeSettings, DEFAULT_CLOUD_DEBOUNCE_MS);
       }
     }
 
@@ -2957,6 +3610,13 @@ export default function App() {
     }
     if (prev.soundEnabled !== next.soundEnabled) {
       changedParts.push(next.soundEnabled ? 'روشن کردن زنگ‌ها' : 'بی‌صدا کردن زنگ‌ها');
+    }
+    if (Boolean(prev.voiceAlertsEnabled ?? true) !== Boolean(next.voiceAlertsEnabled ?? true)) {
+      changedParts.push(
+        next.voiceAlertsEnabled === false
+          ? 'خاموش کردن اعلام صوتی فارسی'
+          : 'روشن کردن اعلام صوتی فارسی',
+      );
     }
     if (prev.posMode !== next.posMode || prev.posEndpoint !== next.posEndpoint) {
       changedParts.push('تنظیمات کارت‌خوان پوز');
@@ -2993,19 +3653,31 @@ export default function App() {
       backgroundId: 'solid-color',
       bgColor: sanitizeColorHex(rawColor, DEFAULT_SHOP_SETTINGS.bgColor || '#080d14'),
     };
-    handlePreviewSettings(next);
     if (quickBgSaveTimerRef.current !== null) {
       window.clearTimeout(quickBgSaveTimerRef.current);
       quickBgSaveTimerRef.current = null;
     }
-    if (immediate) {
-      void handleSaveSettings(next);
-    } else {
-      quickBgSaveTimerRef.current = window.setTimeout(() => {
-        quickBgSaveTimerRef.current = null;
-        void handleSaveSettings(next);
-      }, 360);
-    }
+    void handleSaveSettings(next, immediate);
+  };
+
+  const handleChangeStationColor = (
+    stationNumber: 1 | 2 | 3 | 4,
+    rawColor: string,
+  ) => {
+    const key = String(stationNumber) as '1' | '2' | '3' | '4';
+    const clean = sanitizeColorHex(rawColor, DEFAULT_STATION_COLORS[key]);
+    const current = settingsRef.current;
+    const prevColors = current.stationColors || DEFAULT_STATION_COLORS;
+    if ((prevColors[key] || '').toLowerCase() === clean.toLowerCase()) return;
+    const next: ShopSettings = {
+      ...current,
+      stationColors: {
+        ...DEFAULT_STATION_COLORS,
+        ...prevColors,
+        [key]: clean,
+      },
+    };
+    void handleSaveSettings(next);
   };
 
   const handleUploadCustomBgImage = (dataUrl: string) => {
@@ -3042,25 +3714,30 @@ export default function App() {
       jalaliTime: stamp.jalaliTime,
       createdAtMs: nowEpoch,
     };
-    setWaitlist((prev) => [...prev, entry]);
+    const nextWaitlist = [...waitlistRef.current, entry];
+    waitlistRef.current = nextWaitlist;
+    setWaitlist(nextWaitlist);
+    persistDualJson(LOCAL_KEYS.WAITLIST, nextWaitlist.slice(0, 100));
     if (activeWorkspaceId) {
       const path = `workspaces/${activeWorkspaceId}/waitlist/${entryId}`;
-      try {
-        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'waitlist', entryId), {
-          ownerId: activeWorkspaceId,
-          customerName: entry.customerName,
-          phone: entry.phone,
-          controllers: entry.controllers,
-          preferredMinutes: entry.preferredMinutes,
-          note: entry.note,
-          jalaliDate: entry.jalaliDate,
-          jalaliTime: entry.jalaliTime,
-          createdAtMs: entry.createdAtMs,
-          createdAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
+      void setDoc(doc(db, 'workspaces', activeWorkspaceId, 'waitlist', entryId), {
+        ownerId: activeWorkspaceId,
+        customerName: entry.customerName,
+        phone: entry.phone,
+        controllers: entry.controllers,
+        preferredMinutes: entry.preferredMinutes,
+        note: entry.note,
+        jalaliDate: entry.jalaliDate,
+        jalaliTime: entry.jalaliTime,
+        createdAtMs: entry.createdAtMs,
+        createdAt: serverTimestamp(),
+      }).catch((err) => {
+        try {
+          handleFirestoreError(err, OperationType.CREATE, path);
+        } catch {
+          // Already logged by handleFirestoreError
+        }
+      });
     }
     void recordActivityAlert({
       stationNumber: 0,
@@ -3071,14 +3748,21 @@ export default function App() {
   };
 
   const handleDeleteWaitlist = async (entryId: string) => {
-    setWaitlist((prev) => prev.filter((e) => e.id !== entryId));
+    const nextWaitlist = waitlistRef.current.filter((e) => e.id !== entryId);
+    waitlistRef.current = nextWaitlist;
+    setWaitlist(nextWaitlist);
+    persistDualJson(LOCAL_KEYS.WAITLIST, nextWaitlist.slice(0, 100));
     if (!activeWorkspaceId) return;
     const path = `workspaces/${activeWorkspaceId}/waitlist/${entryId}`;
-    try {
-      await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'waitlist', entryId));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, path);
-    }
+    void deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'waitlist', entryId)).catch(
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.DELETE, path);
+        } catch {
+          // Already logged by handleFirestoreError
+        }
+      },
+    );
   };
 
   const handleSeatWaitlist = async (
@@ -3124,32 +3808,36 @@ export default function App() {
       lastVisitJalali: '',
       createdAtMs: nowEpoch,
     };
-    customersRef.current = [record, ...customersRef.current];
-    setCustomers((prev) => [record, ...prev]);
+    const nextCustomers = [record, ...customersRef.current];
+    customersRef.current = nextCustomers;
+    setCustomers(nextCustomers);
+    persistDualJson(LOCAL_KEYS.CUSTOMERS, nextCustomers.slice(0, 300));
     if (activeWorkspaceId) {
       const path = `workspaces/${activeWorkspaceId}/customers/${customerId}`;
-      try {
-        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId), {
-          ownerId: activeWorkspaceId,
-          name: record.name,
-          phone: record.phone,
-          parentPhone: '',
-          accountBalance: 0,
-          visitsCount: 0,
-          totalPlayedMinutes: 0,
-          loyaltyMinutes: 0,
-          totalSpent: 0,
-          freeHoursRedeemed: 0,
-          defaultDiscountPercent: record.defaultDiscountPercent,
-          note: record.note,
-          lastVisitJalali: '',
-          createdAtMs: record.createdAtMs,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-      }
+      void setDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId), {
+        ownerId: activeWorkspaceId,
+        name: record.name,
+        phone: record.phone,
+        parentPhone: '',
+        accountBalance: 0,
+        visitsCount: 0,
+        totalPlayedMinutes: 0,
+        loyaltyMinutes: 0,
+        totalSpent: 0,
+        freeHoursRedeemed: 0,
+        defaultDiscountPercent: record.defaultDiscountPercent,
+        note: record.note,
+        lastVisitJalali: '',
+        createdAtMs: record.createdAtMs,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      }).catch((err) => {
+        try {
+          handleFirestoreError(err, OperationType.CREATE, path);
+        } catch {
+          // Already logged by handleFirestoreError
+        }
+      });
     }
     void recordActivityAlert({
       stationNumber: 0,
@@ -3177,33 +3865,45 @@ export default function App() {
       ),
       note: params.note.trim().slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
     };
-    setCustomers((prev) =>
-      prev.map((c) => (c.id === customerId ? { ...c, ...clean } : c)),
+    const nextCustomers = customersRef.current.map((c) =>
+      c.id === customerId ? { ...c, ...clean } : c,
     );
+    customersRef.current = nextCustomers;
+    setCustomers(nextCustomers);
+    persistDualJson(LOCAL_KEYS.CUSTOMERS, nextCustomers.slice(0, 300));
     if (!activeWorkspaceId) return;
     const path = `workspaces/${activeWorkspaceId}/customers/${customerId}`;
-    try {
-      await updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId), {
-        name: clean.name,
-        phone: clean.phone,
-        defaultDiscountPercent: clean.defaultDiscountPercent,
-        note: clean.note,
-        updatedAt: serverTimestamp(),
-      });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, path);
-    }
+    void updateDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId), {
+      name: clean.name,
+      phone: clean.phone,
+      defaultDiscountPercent: clean.defaultDiscountPercent,
+      note: clean.note,
+      updatedAt: serverTimestamp(),
+    }).catch((err) => {
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, path);
+      } catch {
+        // Already logged by handleFirestoreError
+      }
+    });
   };
 
   const handleDeleteCustomer = async (customerId: string) => {
-    setCustomers((prev) => prev.filter((c) => c.id !== customerId));
+    const nextCustomers = customersRef.current.filter((c) => c.id !== customerId);
+    customersRef.current = nextCustomers;
+    setCustomers(nextCustomers);
+    persistDualJson(LOCAL_KEYS.CUSTOMERS, nextCustomers.slice(0, 300));
     if (!activeWorkspaceId) return;
     const path = `workspaces/${activeWorkspaceId}/customers/${customerId}`;
-    try {
-      await deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId));
-    } catch (err) {
-      handleFirestoreError(err, OperationType.DELETE, path);
-    }
+    void deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId)).catch(
+      (err) => {
+        try {
+          handleFirestoreError(err, OperationType.DELETE, path);
+        } catch {
+          // Already logged by handleFirestoreError
+        }
+      },
+    );
   };
 
   const applyCustomerCreditMovement = async (params: {
@@ -4047,6 +4747,9 @@ export default function App() {
     await persistAllDomainsDual(restored);
 
     if (activeWorkspaceId) {
+      cancelDebouncedWrite('settings');
+      cancelDebouncedWritesByPrefix('station:');
+      cancelDebouncedWritesByPrefix('buffetPrice:');
       try {
         await setDoc(
           doc(db, 'workspaces', activeWorkspaceId, 'config', 'settings'),
@@ -4061,35 +4764,7 @@ export default function App() {
               'stations',
               String(st.stationNumber),
             ),
-            {
-              ownerId: activeWorkspaceId,
-              stationNumber: st.stationNumber,
-              status: st.status,
-              mode: st.mode,
-              controllers: st.controllers,
-              startTimeMs: st.startTimeMs,
-              targetEndTimeMs: st.targetEndTimeMs,
-              durationMinutes: st.durationMinutes,
-              isPaused: st.isPaused,
-              pausedAtMs: st.pausedAtMs,
-              accumulatedPausedMs: st.accumulatedPausedMs,
-              alarmSound: st.alarmSound,
-              customerName: st.customerName.slice(
-                0,
-                SCHEMA_LIMITS.CUSTOMER_NAME_MAX,
-              ),
-              roundingMode: isValidRoundingMode(st.roundingMode)
-                ? st.roundingMode
-                : 'none',
-              buffetAmount: Math.max(0, Number(st.buffetAmount) || 0),
-              buffetSummary: String(st.buffetSummary || '').slice(
-                0,
-                SCHEMA_LIMITS.BUFFET_SUMMARY_MAX,
-              ),
-              extraRounds: Math.max(0, Math.min(999, Math.floor(Number(st.extraRounds) || 0))),
-              coPlayer: serializeCoPlayerPayload(st.coPlayer),
-              updatedAt: serverTimestamp(),
-            },
+            buildFirestoreStationDocPayload(activeWorkspaceId, st),
           );
         }
         await syncWorkspaceCollectionsToCloud({
@@ -4161,6 +4836,7 @@ export default function App() {
   };
 
   const handleLinkShopId = (shopId: string) => {
+    void flushAllDebouncedWrites();
     const clean = shopId.trim();
     if (clean) {
       localStorage.setItem(LOCAL_KEYS.LINKED_SHOP, clean);
@@ -4214,20 +4890,36 @@ export default function App() {
 
   const handleUpdateBuffetPrice = (itemId: string, price: number) => {
     const clean = Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(price)));
-    setBuffetPriceOverrides((prev) => ({ ...prev, [itemId]: clean }));
+    const next = { ...buffetPriceOverridesRef.current, [itemId]: clean };
+    buffetPriceOverridesRef.current = next;
+    setBuffetPriceOverrides(next);
+    persistDualJson(LOCAL_KEYS.BUFFET_PRICES, next);
     if (activeWorkspaceId && isValidFirestoreDocId(itemId)) {
       const path = `workspaces/${activeWorkspaceId}/buffetPrices/${itemId}`;
-      void setDoc(doc(db, 'workspaces', activeWorkspaceId, 'buffetPrices', itemId), {
-        ownerId: activeWorkspaceId,
-        price: clean,
-        updatedAt: serverTimestamp(),
-      }).catch((err) => handleFirestoreError(err, OperationType.WRITE, path));
+      scheduleDebouncedWrite(
+        `buffetPrice:${itemId}`,
+        async () => {
+          try {
+            await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'buffetPrices', itemId), {
+              ownerId: activeWorkspaceId,
+              price: clean,
+              updatedAt: serverTimestamp(),
+            });
+          } catch (err) {
+            handleFirestoreError(err, OperationType.WRITE, path);
+          }
+        },
+        DEFAULT_CLOUD_DEBOUNCE_MS,
+      );
     }
   };
 
   const handleResetBuffetPrices = () => {
+    cancelDebouncedWritesByPrefix('buffetPrice:');
     const prevKeys = Object.keys(buffetPriceOverridesRef.current);
+    buffetPriceOverridesRef.current = {};
     setBuffetPriceOverrides({});
+    persistDualJson(LOCAL_KEYS.BUFFET_PRICES, {});
     if (activeWorkspaceId && prevKeys.length > 0) {
       const batch = writeBatch(db);
       for (const itemId of prevKeys) {
@@ -4236,9 +4928,13 @@ export default function App() {
         }
       }
       const path = `workspaces/${activeWorkspaceId}/buffetPrices`;
-      void batch.commit().catch((err) =>
-        handleFirestoreError(err, OperationType.DELETE, path),
-      );
+      void batch.commit().catch((err) => {
+        try {
+          handleFirestoreError(err, OperationType.DELETE, path);
+        } catch {
+          // Already logged by handleFirestoreError
+        }
+      });
     }
   };
 
@@ -4811,6 +5507,47 @@ export default function App() {
               </button>
             </div>
 
+            <button
+              type="button"
+              onClick={() => requestOpenSettings('network')}
+              role="status"
+              aria-live="polite"
+              title={
+                topSyncStatus === 'synced'
+                  ? 'اتصال به سرور برقرار و همگام است — کلیک برای جزئیات شبکه'
+                  : topSyncStatus === 'syncing'
+                    ? 'در حال ارسال یا دریافت تغییرات با سرور ابری — کلیک برای جزئیات شبکه'
+                    : 'آفلاین یا عدم اتصال به سرور — همه تغییرات در حافظه محلی ذخیره می‌شوند'
+              }
+              className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-xl border text-[10px] sm:text-[11px] font-bold whitespace-nowrap shrink-0 transition-all active:scale-95 cursor-pointer ${
+                topSyncStatus === 'synced'
+                  ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20'
+                  : topSyncStatus === 'syncing'
+                    ? 'border-amber-500/50 bg-amber-500/15 text-amber-700 dark:text-amber-200 hover:bg-amber-500/25'
+                    : 'border-rose-500/55 bg-rose-500/15 text-rose-700 dark:text-rose-200 hover:bg-rose-500/25'
+              }`}
+            >
+              {topSyncStatus === 'synced' ? (
+                <>
+                  <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0 shadow-[0_0_8px_rgba(16,185,129,0.75)]" />
+                  <span className="hidden sm:inline">متصل و همگام</span>
+                  <span className="sm:hidden">متصل</span>
+                </>
+              ) : topSyncStatus === 'syncing' ? (
+                <>
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-500 dark:text-amber-300 shrink-0" />
+                  <span className="hidden sm:inline">در حال همگام‌سازی...</span>
+                  <span className="sm:hidden">همگام‌سازی...</span>
+                </>
+              ) : (
+                <>
+                  <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+                  <span className="hidden sm:inline">آفلاین (ذخیره محلی)</span>
+                  <span className="sm:hidden">آفلاین</span>
+                </>
+              )}
+            </button>
+
             <PWAInstallButton
               accent={accent}
               liteMode={liteMode}
@@ -5129,20 +5866,26 @@ export default function App() {
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-200/75 dark:bg-white/5 hover:bg-slate-300/80 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/15 text-[11px] sm:text-xs text-slate-800 dark:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
                     >
                       <span
-                        className={`w-2 h-2 rounded-full ${
-                          activeWorkspaceId && isOnline
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          topSyncStatus === 'synced'
                             ? 'bg-emerald-500'
-                            : activeWorkspaceId
-                              ? 'bg-amber-400'
-                              : 'bg-amber-400'
+                            : topSyncStatus === 'syncing'
+                              ? 'bg-amber-400 animate-pulse'
+                              : 'bg-rose-500'
                         }`}
                       />
-                      <MonitorSmartphone className="w-3.5 h-3.5" style={{ color: accent }} />
+                      {topSyncStatus === 'syncing' ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                      ) : (
+                        <MonitorSmartphone className="w-3.5 h-3.5" style={{ color: accent }} />
+                      )}
                       <span>
                         {activeWorkspaceId
-                          ? isOnline
-                            ? 'همگام‌سازی زنده متصل'
-                            : 'آفلاین (ذخیره موقت)'
+                          ? topSyncStatus === 'synced'
+                            ? 'متصل و همگام'
+                            : topSyncStatus === 'syncing'
+                              ? 'در حال همگام‌سازی...'
+                              : 'آفلاین (ذخیره محلی)'
                           : 'اتصال گوشی و کامپیوتر'}
                       </span>
                     </button>
@@ -5409,6 +6152,7 @@ export default function App() {
                         onRequestTransfer={(num) =>
                           setTransferSourceStationNumber(num)
                         }
+                        onChangeStationColor={handleChangeStationColor}
                         onRequestCheckout={(
                           st,
                           method,
@@ -5493,7 +6237,9 @@ export default function App() {
                   onExportBackup={handleExportJsonBackup}
                   onRestoreBackup={handleRestoreJsonBackup}
                   onDeleteTransaction={handleDeleteTransaction}
+                  onUpdateTransaction={handleUpdateTransaction}
                   onAddDebtor={handleAddDebtor}
+                  onEditDebtor={handleEditDebtor}
                   onSettleDebtor={handleSettleDebtor}
                   onDeleteDebtor={handleDeleteDebtor}
                   onAddExpense={handleAddExpense}
@@ -5694,10 +6440,10 @@ export default function App() {
               type="button"
               onClick={() => requestOpenSettings('network')}
               role="status"
-              className="inline-flex items-center gap-2 rounded-xl border border-amber-500/60 bg-amber-950/95 hover:bg-amber-900 text-amber-100 px-3 py-2 text-[11px] font-semibold shadow-lg cursor-pointer transition-colors"
+              className="inline-flex items-center gap-2 rounded-xl border border-rose-500/60 bg-rose-950/95 hover:bg-rose-900 text-rose-100 px-3 py-2 text-[11px] font-semibold shadow-lg cursor-pointer transition-colors"
             >
-              <WifiOff className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span>حالت آفلاین — تغییرات پس از اتصال اینترنت همگام می‌شوند</span>
+              <WifiOff className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              <span>آفلاین (ذخیره محلی) — تغییرات پس از اتصال خودکار همگام می‌شوند</span>
             </button>
           ) : null}
         </div>

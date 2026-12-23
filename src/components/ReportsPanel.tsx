@@ -3,12 +3,14 @@ import {
   ArrowLeftRight,
   BarChart3,
   Calendar,
+  Check,
   CreditCard,
   Download,
   FileSpreadsheet,
   FileText,
   LineChart as LineChartIcon,
   Loader2,
+  Pencil,
   Trash2,
   TrendingUp,
   Wallet,
@@ -27,6 +29,9 @@ import {
 } from 'recharts';
 import {
   PAYMENT_METHOD_OPTIONS,
+  SCHEMA_LIMITS,
+  formatCardNumber,
+  getCardShortLabel,
   getPaymentMethodLabel,
   normalizePaymentMethod,
   type PaymentMethod,
@@ -39,6 +44,7 @@ import {
   formatToman,
   getJalaliStamp,
   pad2,
+  toEnglishDigits,
 } from '../utils/jalali';
 import {
   exportReportToExcel,
@@ -51,6 +57,16 @@ interface ReportsPanelProps {
   transactions: TransactionRecord[];
   settings: ShopSettings;
   onDeleteTransaction: (txId: string) => Promise<void>;
+  onUpdateTransaction?: (
+    txId: string,
+    updates: {
+      amount: number;
+      posRef: string;
+      cardId: string;
+      cardLabel: string;
+      note: string;
+    },
+  ) => Promise<void>;
 }
 
 function getPreviousJalaliMonths(currentMonth: string, count = 6): string[] {
@@ -187,6 +203,7 @@ export const ReportsPanel: React.FC<ReportsPanelProps> = ({
   transactions,
   settings,
   onDeleteTransaction,
+  onUpdateTransaction,
 }) => {
   const todayStamp = getJalaliStamp(new Date());
   const [periodMode, setPeriodMode] = useState<'daily' | 'monthly'>('daily');
@@ -200,6 +217,12 @@ export const ReportsPanel: React.FC<ReportsPanelProps> = ({
   const [exportingExcel, setExportingExcel] = useState(false);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [editingTxId, setEditingTxId] = useState<string | null>(null);
+  const [editAmount, setEditAmount] = useState('');
+  const [editPosRef, setEditPosRef] = useState('');
+  const [editCardId, setEditCardId] = useState('');
+  const [editNote, setEditNote] = useState('');
+  const [editSaving, setEditSaving] = useState(false);
 
   const accent = settings.themeColor || '#10b981';
   const isLight = (settings.colorMode ?? 'dark') === 'light';
@@ -274,6 +297,49 @@ export const ReportsPanel: React.FC<ReportsPanelProps> = ({
       sessionCount: periodTransactions.length,
     };
   }, [periodTransactions, periodMode, settings.dailyCostPerConsole]);
+
+  const bankCards = settings.bankCards || [];
+
+  const bankCardBreakdown = useMemo(() => {
+    const map = new Map<
+      string,
+      { id: string; label: string; total: number; count: number }
+    >();
+    bankCards.forEach((card) => {
+      map.set(card.id, {
+        id: card.id,
+        label: getCardShortLabel(card),
+        total: 0,
+        count: 0,
+      });
+    });
+
+    periodTransactions.forEach((tx) => {
+      if (normalizePaymentMethod(tx.paymentMethod) !== 'card_to_card') return;
+      const key = (tx.cardId || '').trim() || '__unspecified__';
+      const existing = map.get(key);
+      if (existing) {
+        existing.total += tx.amount;
+        existing.count += 1;
+      } else {
+        map.set(key, {
+          id: key,
+          label:
+            key === '__unspecified__'
+              ? 'کارت مشخص‌نشده / قدیمی'
+              : tx.cardLabel?.trim() || 'کارت حذف‌شده',
+          total: tx.amount,
+          count: 1,
+        });
+      }
+    });
+
+    const rows = Array.from(map.values()).filter(
+      (r) => r.total > 0 || bankCards.some((c) => c.id === r.id),
+    );
+    const total = rows.reduce((s, r) => s + r.total, 0);
+    return { rows, total };
+  }, [periodTransactions, bankCards]);
 
   const perConsoleStats = useMemo(() => {
     const rows = ([1, 2, 3, 4] as const).map((num) => {
@@ -543,7 +609,11 @@ export const ReportsPanel: React.FC<ReportsPanelProps> = ({
       String(t.controllers),
       String(t.durationSeconds),
       getPaymentMethodLabel(t.paymentMethod),
-      t.posRef || '-',
+      t.posRef
+        ? t.cardLabel
+          ? `${t.cardLabel} (${t.posRef})`
+          : t.posRef
+        : t.cardLabel || '-',
       String(t.amount),
       t.note || '-',
     ]);
@@ -1601,6 +1671,48 @@ export const ReportsPanel: React.FC<ReportsPanelProps> = ({
         </div>
       </div>
 
+      {/* Per-Bank-Card Card-to-Card Breakdown */}
+      {bankCardBreakdown.rows.length > 0 ? (
+        <div className={`${glassCard} p-4 sm:p-5 space-y-3 min-w-0`}>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 dark:border-white/10 pb-2.5">
+            <div className="flex items-center gap-2">
+              <CreditCard className="w-4 h-4 text-violet-600 dark:text-violet-400" />
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                جمع واریزی کارت به کارت به تفکیک هر شماره کارت
+              </h3>
+            </div>
+            <span className="font-digits text-xs font-bold text-violet-700 dark:text-violet-300">
+              جمع کل: {formatToman(bankCardBreakdown.total)} تومان
+            </span>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {bankCardBreakdown.rows.map((row) => (
+              <div
+                key={row.id}
+                className={`${glassInner} px-3.5 py-2.5 flex items-center justify-between gap-2`}
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                    {row.label}
+                  </div>
+                  <div className="text-[11px] font-digits text-slate-600 dark:text-slate-400">
+                    {row.count} تراکنش
+                  </div>
+                </div>
+                <div className="text-left shrink-0">
+                  <div className="font-digits text-sm font-black text-violet-700 dark:text-violet-300">
+                    {formatToman(row.total)}
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                    تومان
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
       {/* Detailed Transaction History */}
       <div className={`${glassCard} overflow-hidden min-w-0`}>
         <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200/80 dark:border-white/10 flex flex-wrap items-center justify-between gap-2">
@@ -1632,6 +1744,11 @@ export const ReportsPanel: React.FC<ReportsPanelProps> = ({
               <tbody className="divide-y divide-slate-200/75 dark:divide-white/10">
                 {filteredTransactions.map((tx) => {
                   const normalizedMethod = normalizePaymentMethod(tx.paymentMethod);
+                  const canEdit =
+                    Boolean(onUpdateTransaction) &&
+                    (normalizedMethod === 'pos' ||
+                      normalizedMethod === 'card_to_card');
+                  const isEditing = editingTxId === tx.id;
                   return (
                   <tr
                     key={tx.id}
@@ -1678,23 +1795,164 @@ export const ReportsPanel: React.FC<ReportsPanelProps> = ({
                       </span>
                     </td>
                     <td className="py-2.5 px-4 font-digits text-slate-600 dark:text-slate-400">
-                      {tx.posRef || '-'}
+                      {isEditing ? (
+                        <div className="space-y-1 min-w-[140px]">
+                          {normalizedMethod === 'card_to_card' &&
+                          bankCards.length > 0 ? (
+                            <select
+                              value={editCardId}
+                              onChange={(e) => setEditCardId(e.target.value)}
+                              className="w-full bg-white dark:bg-black/55 border border-slate-300 dark:border-white/20 rounded-lg px-2 py-1 text-[11px] text-slate-900 dark:text-white"
+                            >
+                              <option value="">بدون انتخاب کارت</option>
+                              {bankCards.map((c) => (
+                                <option
+                                  key={c.id}
+                                  value={c.id}
+                                  className="bg-white dark:bg-[#0f1724] text-slate-900 dark:text-white"
+                                >
+                                  {c.label ? `${c.label} — ` : ''}
+                                  {formatCardNumber(c.cardNumber)}
+                                </option>
+                              ))}
+                            </select>
+                          ) : null}
+                          <input
+                            type="text"
+                            maxLength={SCHEMA_LIMITS.POS_REF_MAX}
+                            value={editPosRef}
+                            onChange={(e) =>
+                              setEditPosRef(toEnglishDigits(e.target.value))
+                            }
+                            placeholder="کد پیگیری / ۴ رقم"
+                            className="w-full bg-white dark:bg-black/55 border border-slate-300 dark:border-white/20 rounded-lg px-2 py-1 text-[11px] font-digits text-slate-900 dark:text-white"
+                          />
+                        </div>
+                      ) : (
+                        <div className="space-y-0.5">
+                          <div>{tx.posRef || '-'}</div>
+                          {tx.cardLabel ? (
+                            <div className="text-[10px] text-violet-700 dark:text-violet-300">
+                              {tx.cardLabel}
+                            </div>
+                          ) : null}
+                        </div>
+                      )}
                     </td>
                     <td className="py-2.5 px-4 font-digits font-semibold text-slate-900 dark:text-white whitespace-nowrap">
-                      {formatToman(tx.amount)} تومان
+                      {isEditing ? (
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          value={editAmount}
+                          onChange={(e) =>
+                            setEditAmount(
+                              toEnglishDigits(e.target.value).replace(/[^\d]/g, ''),
+                            )
+                          }
+                          className="w-28 bg-white dark:bg-black/55 border border-emerald-500/60 rounded-lg px-2 py-1 text-xs font-digits font-bold text-emerald-700 dark:text-emerald-300"
+                        />
+                      ) : (
+                        `${formatToman(tx.amount)} تومان`
+                      )}
                     </td>
-                    <td className="py-2.5 px-4 text-slate-600 dark:text-slate-400 max-w-[160px] truncate">
-                      {tx.note || '-'}
+                    <td className="py-2.5 px-4 text-slate-600 dark:text-slate-400 max-w-[180px]">
+                      {isEditing ? (
+                        <input
+                          type="text"
+                          maxLength={SCHEMA_LIMITS.TX_NOTE_MAX}
+                          value={editNote}
+                          onChange={(e) => setEditNote(e.target.value)}
+                          placeholder="توضیحات..."
+                          className="w-full min-w-[130px] bg-white dark:bg-black/55 border border-slate-300 dark:border-white/20 rounded-lg px-2 py-1 text-[11px] text-slate-900 dark:text-white"
+                        />
+                      ) : (
+                        <span className="block truncate">{tx.note || '-'}</span>
+                      )}
                     </td>
-                    <td className="py-2.5 px-4 text-left">
-                      <button
-                        type="button"
-                        onClick={() => onDeleteTransaction(tx.id)}
-                        title="حذف تراکنش"
-                        className="p-1 rounded text-slate-500 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                    <td className="py-2.5 px-4 text-left whitespace-nowrap">
+                      {isEditing ? (
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={editSaving}
+                            onClick={async () => {
+                              if (!onUpdateTransaction) return;
+                              const nextAmt = Math.min(
+                                SCHEMA_LIMITS.MAX_AMOUNT,
+                                Math.max(
+                                  0,
+                                  Number(
+                                    toEnglishDigits(editAmount).replace(/[^\d]/g, ''),
+                                  ) || 0,
+                                ),
+                              );
+                              const chosenCard =
+                                normalizedMethod === 'card_to_card'
+                                  ? bankCards.find((c) => c.id === editCardId) || null
+                                  : null;
+                              setEditSaving(true);
+                              try {
+                                await onUpdateTransaction(tx.id, {
+                                  amount: nextAmt,
+                                  posRef: toEnglishDigits(editPosRef)
+                                    .trim()
+                                    .slice(0, SCHEMA_LIMITS.POS_REF_MAX),
+                                  cardId: chosenCard?.id || '',
+                                  cardLabel: chosenCard
+                                    ? getCardShortLabel(chosenCard)
+                                    : '',
+                                  note: editNote
+                                    .trim()
+                                    .slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+                                });
+                                setEditingTxId(null);
+                              } finally {
+                                setEditSaving(false);
+                              }
+                            }}
+                            title="ذخیره ویرایش"
+                            className="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer disabled:opacity-50"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingTxId(null)}
+                            title="انصراف"
+                            className="p-1.5 rounded-lg bg-slate-200 dark:bg-white/10 text-slate-700 dark:text-slate-200 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <div className="inline-flex items-center gap-1">
+                          {canEdit ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingTxId(tx.id);
+                                setEditAmount(String(tx.amount));
+                                setEditPosRef(tx.posRef || '');
+                                setEditCardId(tx.cardId || '');
+                                setEditNote(tx.note || '');
+                              }}
+                              title="ویرایش مبلغ و اطلاعات پوز/کارت"
+                              className="p-1 rounded text-slate-500 hover:text-sky-600 dark:hover:text-sky-300 transition-colors cursor-pointer"
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={() => onDeleteTransaction(tx.id)}
+                            title="حذف تراکنش"
+                            className="p-1 rounded text-slate-500 hover:text-red-600 dark:hover:text-red-400 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                   );

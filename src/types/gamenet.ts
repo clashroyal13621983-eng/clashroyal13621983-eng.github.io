@@ -104,6 +104,68 @@ export const ROUNDING_STEP_OPTIONS: { value: RoundingStep; label: string }[] = [
   { value: 10000, label: '10,000 تومان' },
 ];
 
+export type StationTitleSizeId = 'sm' | 'md' | 'lg' | 'xl';
+
+export const STATION_TITLE_SIZE_OPTIONS: {
+  id: StationTitleSizeId;
+  label: string;
+  className: string;
+}[] = [
+  { id: 'sm', label: 'کوچک', className: 'text-3xl sm:text-4xl' },
+  { id: 'md', label: 'متوسط', className: 'text-4xl sm:text-5xl' },
+  { id: 'lg', label: 'بزرگ', className: 'text-5xl sm:text-6xl' },
+  { id: 'xl', label: 'خیلی بزرگ', className: 'text-6xl sm:text-[68px]' },
+];
+
+export type StationColorMap = Record<'1' | '2' | '3' | '4', string>;
+
+export const DEFAULT_STATION_COLORS: StationColorMap = {
+  '1': '#10b981', // سبز / فیروزه‌ای
+  '2': '#3b82f6', // آبی
+  '3': '#f59e0b', // نارنجی / کهربایی
+  '4': '#a855f7', // بنفش
+};
+
+export const STATION_ACCENT_SWATCHES: { color: string; label: string }[] = [
+  { color: '#10b981', label: 'سبز' },
+  { color: '#14b8a6', label: 'فیروزه‌ای' },
+  { color: '#3b82f6', label: 'آبی' },
+  { color: '#6366f1', label: 'نیلی' },
+  { color: '#a855f7', label: 'بنفش' },
+  { color: '#ec4899', label: 'صورتی' },
+  { color: '#f43f5e', label: 'قرمز' },
+  { color: '#f97316', label: 'نارنجی' },
+  { color: '#f59e0b', label: 'کهربایی' },
+  { color: '#06b6d4', label: 'فیروزه روشن' },
+];
+
+export interface BankCardConfig {
+  id: string;
+  label: string;
+  cardNumber: string;
+}
+
+export type PrepaidMethod =
+  | 'none'
+  | 'cash'
+  | 'pos'
+  | 'card_to_card'
+  | 'mixed_cash_pos'
+  | 'mixed_cash_card';
+
+export function formatCardNumber(raw: string): string {
+  const digits = String(raw || '').replace(/\D/g, '').slice(0, 16);
+  return digits.replace(/(\d{4})(?=\d)/g, '$1-');
+}
+
+export function getCardShortLabel(card: BankCardConfig): string {
+  const digits = String(card.cardNumber || '').replace(/\D/g, '');
+  const tail = digits.length >= 4 ? digits.slice(-4) : digits;
+  const label = card.label.trim();
+  if (label && tail) return `${label} (${tail})`;
+  return label || (tail ? `کارت ${tail}` : 'کارت بانکی');
+}
+
 export const SHOP_ICON_PATH = '/src/assets/images/mrfifa_app_icon_1796971331928.jpg';
 
 export const UI_FONT_FA_OPTIONS: {
@@ -689,6 +751,7 @@ export interface ShopSettings {
   posMode: PosMode;
   posEndpoint: string;
   soundEnabled: boolean;
+  voiceAlertsEnabled?: boolean;
   themeColor: string;
   surfaceTheme: SurfaceThemeId;
   backgroundId: BackgroundId;
@@ -707,6 +770,9 @@ export interface ShopSettings {
   colorMode: ColorMode;
   statsPinHash?: string;
   loyaltyHoursTarget?: number;
+  stationColors?: StationColorMap;
+  stationTitleSize?: StationTitleSizeId;
+  bankCards?: BankCardConfig[];
 }
 
 export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
@@ -717,6 +783,7 @@ export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   posMode: 'manual',
   posEndpoint: 'http://localhost:8080/api/pos/pay',
   soundEnabled: true,
+  voiceAlertsEnabled: true,
   themeColor: '#10b981',
   surfaceTheme: 'slate',
   backgroundId: 'solid-color',
@@ -735,6 +802,9 @@ export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   colorMode: 'dark',
   statsPinHash: '',
   loyaltyHoursTarget: 10,
+  stationColors: { ...DEFAULT_STATION_COLORS },
+  stationTitleSize: 'lg',
+  bankCards: [],
 };
 
 export interface CoPlayerState {
@@ -779,6 +849,11 @@ export interface StationState {
   buffetSummary: string;
   extraRounds: number;
   coPlayer: CoPlayerState;
+  prepaidAmount?: number;
+  prepaidMethod?: PrepaidMethod;
+  prepaidCashAmount?: number;
+  prepaidCardId?: string;
+  prepaidRef?: string;
 }
 
 const DEFAULT_ALARMS: Record<1 | 2 | 3 | 4, AlarmSoundType> = {
@@ -807,6 +882,11 @@ export const createInitialStations = (): StationState[] =>
     buffetSummary: '',
     extraRounds: 0,
     coPlayer: createDefaultCoPlayer(),
+    prepaidAmount: 0,
+    prepaidMethod: 'none',
+    prepaidCashAmount: 0,
+    prepaidCardId: '',
+    prepaidRef: '',
   }));
 
 export interface TransactionRecord {
@@ -825,6 +905,9 @@ export interface TransactionRecord {
   jalaliMonth: string;
   jalaliTime: string;
   note: string;
+  cardId?: string;
+  cardLabel?: string;
+  adjustmentAmount?: number;
 }
 
 export interface DebtorRecord {
@@ -835,10 +918,14 @@ export interface DebtorRecord {
   amount: number;
   originalAmount: number;
   stationNumber: 0 | 1 | 2 | 3 | 4;
+  durationSeconds?: number;
   jalaliDate: string;
   jalaliTime: string;
   status: DebtorStatus;
   note: string;
+  settledMethod?: PaymentMethod | 'none';
+  settledCardId?: string;
+  settledRef?: string;
 }
 
 export type AlertCategory =

@@ -42,6 +42,10 @@
           "type": "boolean",
           "description": "Whether end-of-time alarm chime is enabled."
         },
+        "voiceAlertsEnabled": {
+          "type": "boolean",
+          "description": "Whether Persian Web Speech voice announcements are enabled."
+        },
         "themeColor": {
           "type": "string",
           "description": "Hex accent color chosen by the shop owner.",
@@ -164,6 +168,20 @@
         "loyaltyHoursTarget": {
           "type": "number",
           "description": "Played hours required for a regular customer to earn 1 free gaming hour (default 10)."
+        },
+        "stationColors": {
+          "type": "object",
+          "description": "Custom accent hex colors for stations 1 through 4."
+        },
+        "stationTitleSize": {
+          "type": "string",
+          "enum": ["sm", "md", "lg", "xl"],
+          "maxLength": 8,
+          "description": "Font size preset for the centered console title on each card."
+        },
+        "bankCards": {
+          "type": "array",
+          "description": "Up to 10 configured bank cards for card-to-card payments and per-card revenue breakdown."
         },
         "updatedAt": {
           "type": "string",
@@ -301,6 +319,26 @@
             "customerName": { "type": "string", "maxLength": 80 }
           }
         },
+        "prepaidAmount": {
+          "type": "number",
+          "description": "Total prepayment recorded before starting the session (already counted in transactions)."
+        },
+        "prepaidMethod": {
+          "type": "string",
+          "enum": ["none", "cash", "pos", "card_to_card", "mixed_cash_pos", "mixed_cash_card"],
+          "maxLength": 24
+        },
+        "prepaidCashAmount": {
+          "type": "number"
+        },
+        "prepaidCardId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "prepaidRef": {
+          "type": "string",
+          "maxLength": 60
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time"
@@ -392,7 +430,22 @@
           "type": "string",
           "maxLength": 120
         },
+        "cardId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "cardLabel": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "adjustmentAmount": {
+          "type": "number"
+        },
         "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
           "type": "string",
           "format": "date-time"
         }
@@ -434,12 +487,10 @@
         },
         "lastName": {
           "type": "string",
-          "minLength": 1,
           "maxLength": 60
         },
         "phone": {
           "type": "string",
-          "minLength": 4,
           "maxLength": 20
         },
         "amount": {
@@ -450,6 +501,10 @@
         },
         "stationNumber": {
           "type": "number"
+        },
+        "durationSeconds": {
+          "type": "number",
+          "description": "Play duration in seconds recorded with the debt."
         },
         "jalaliDate": {
           "type": "string",
@@ -469,6 +524,19 @@
         "note": {
           "type": "string",
           "maxLength": 150
+        },
+        "settledMethod": {
+          "type": "string",
+          "enum": ["none", "cash", "pos", "card_to_card"],
+          "maxLength": 16
+        },
+        "settledCardId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "settledRef": {
+          "type": "string",
+          "maxLength": 60
         },
         "createdAt": {
           "type": "string",

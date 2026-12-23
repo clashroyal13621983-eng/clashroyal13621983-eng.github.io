@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_STATION_COLORS,
   createDefaultCoPlayer,
   type ShopSettings,
   type StationState,
@@ -91,6 +92,10 @@ export const TransferStationModal: React.FC<TransferStationModalProps> = ({
     coPlayer.status === 'running' || coPlayer.status === 'alarm';
 
   const buffetAmount = Math.max(0, Number(sourceStation.buffetAmount) || 0);
+  const prepaidAmount = Math.max(
+    0,
+    Math.round(Number(sourceStation.prepaidAmount) || 0),
+  );
   const extraRounds = Math.max(
     0,
     Math.floor(Number(sourceStation.extraRounds) || 0),
@@ -224,7 +229,10 @@ export const TransferStationModal: React.FC<TransferStationModalProps> = ({
               </div>
             </div>
 
-            {sourceStation.customerName.trim() || isCoActive || buffetAmount > 0 ? (
+            {sourceStation.customerName.trim() ||
+            isCoActive ||
+            buffetAmount > 0 ||
+            prepaidAmount > 0 ? (
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 border-t border-slate-200/70 dark:border-white/10 text-[11px] text-slate-700 dark:text-slate-300">
                 {sourceStation.customerName.trim() ? (
                   <span className="inline-flex items-center gap-1">
@@ -232,6 +240,11 @@ export const TransferStationModal: React.FC<TransferStationModalProps> = ({
                     <span className="font-semibold">
                       {sourceStation.customerName.trim()}
                     </span>
+                  </span>
+                ) : null}
+                {prepaidAmount > 0 ? (
+                  <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300 font-semibold font-digits">
+                    پیش‌پرداخت: {formatToman(prepaidAmount)} ت
                   </span>
                 ) : null}
                 {isCoActive ? (
@@ -282,6 +295,11 @@ export const TransferStationModal: React.FC<TransferStationModalProps> = ({
                 {otherStations.map((st) => {
                   const isFree = st.status === 'idle';
                   const isSelected = selectedTarget === st.stationNumber;
+                  const targetKey = String(st.stationNumber) as '1' | '2' | '3' | '4';
+                  const targetColor =
+                    settings.stationColors?.[targetKey] ||
+                    DEFAULT_STATION_COLORS[targetKey] ||
+                    accent;
                   const statusLabel = isFree
                     ? 'آزاد — آماده انتقال'
                     : st.status === 'alarm'
@@ -323,13 +341,19 @@ export const TransferStationModal: React.FC<TransferStationModalProps> = ({
                             isSelected
                               ? ''
                               : isFree
-                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/35'
+                                ? 'border'
                                 : 'bg-slate-200/80 dark:bg-white/10 text-slate-500 dark:text-slate-400'
                           }`}
                           style={
                             isSelected
-                              ? { backgroundColor: accent, color: accentFg }
-                              : undefined
+                              ? { backgroundColor: targetColor, color: getContrastTextColor(targetColor) }
+                              : isFree
+                                ? {
+                                    backgroundColor: hexToRgba(targetColor, isDark ? 0.2 : 0.14),
+                                    borderColor: hexToRgba(targetColor, 0.5),
+                                    color: isDark ? targetColor : '#0f172a',
+                                  }
+                                : undefined
                           }
                         >
                           {st.stationNumber}

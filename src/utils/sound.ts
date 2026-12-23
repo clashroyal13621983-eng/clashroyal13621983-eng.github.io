@@ -462,3 +462,243 @@ export function playWarningBeep(): void {
     });
   });
 }
+
+// --- Persian Voice Announcements (Web Speech API / fa-IR, male voice priority) ---
+
+const PERSIAN_NUMBER_WORDS: Record<number, string> = {
+  1: 'یک',
+  2: 'دو',
+  3: 'سه',
+  4: 'چهار',
+};
+
+const MALE_VOICE_HINT_RE =
+  /farid|dariush|arman|kaveh|sina|reza|amir|ali|mohammad|mehdi|nima|parsa|mehrad|arash|behnam|male|\bman\b|\bboy\b|مرد|آقا/i;
+const FEMALE_VOICE_HINT_RE =
+  /dilara|sara|mina|nazanin|maryam|fatemeh|zahra|female|woman|girl|زن|خانم/i;
+
+let speechUnlocked = false;
+let voicesListenerBound = false;
+let cachedVoices: SpeechSynthesisVoice[] = [];
+
+function canUseSpeechSynthesis(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    'speechSynthesis' in window &&
+    typeof window.SpeechSynthesisUtterance === 'function'
+  );
+}
+
+function refreshCachedVoices(): SpeechSynthesisVoice[] {
+  if (!canUseSpeechSynthesis()) return [];
+  try {
+    const list = window.speechSynthesis.getVoices();
+    if (Array.isArray(list) && list.length > 0) {
+      cachedVoices = list;
+    }
+  } catch {
+    // Ignore restricted speech API errors
+  }
+  return cachedVoices;
+}
+
+function ensureVoicesListener(): void {
+  if (!canUseSpeechSynthesis() || voicesListenerBound) return;
+  voicesListenerBound = true;
+  refreshCachedVoices();
+  try {
+    window.speechSynthesis.addEventListener?.('voiceschanged', refreshCachedVoices);
+  } catch {
+    // Older browsers may not implement addEventListener on speechSynthesis
+    try {
+      const prev = window.speechSynthesis.onvoiceschanged;
+      window.speechSynthesis.onvoiceschanged = function (ev) {
+        refreshCachedVoices();
+        if (typeof prev === 'function') prev.call(this, ev);
+      };
+    } catch {
+      // Ignore
+    }
+  }
+}
+
+export function isAudioAndSpeechUnlocked(): boolean {
+  return speechUnlocked;
+}
+
+/**
+ * Unlocks Web Audio & primes Web Speech synthesis on the first user gesture
+ * (required by mobile and desktop browser autoplay policies).
+ */
+export function unlockAudioAndSpeech(): void {
+  speechUnlocked = true;
+  try {
+    if (sharedAudioCtx && sharedAudioCtx.state === 'suspended') {
+      void sharedAudioCtx.resume().catch(() => {});
+    }
+  } catch {
+    // Ignore
+  }
+  if (!canUseSpeechSynthesis()) return;
+  ensureVoicesListener();
+  refreshCachedVoices();
+  try {
+    if (window.speechSynthesis.paused) {
+      window.speechSynthesis.resume();
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+function selectBestPersianMaleVoice(): {
+  voice: SpeechSynthesisVoice | null;
+  isMaleMatched: boolean;
+  isPersian: boolean;
+} {
+  ensureVoicesListener();
+  const voices = refreshCachedVoices();
+  if (voices.length === 0) {
+    return { voice: null, isMaleMatched: false, isPersian: false };
+  }
+
+  const persianVoices = voices.filter((v) => {
+    const lang = (v.lang || '').toLowerCase();
+    const name = (v.name || '').toLowerCase();
+    return (
+      lang.startsWith('fa') ||
+      name.includes('persian') ||
+      name.includes('farsi') ||
+      name.includes('فارسی')
+    );
+  });
+
+  if (persianVoices.length === 0) {
+    return { voice: null, isMaleMatched: false, isPersian: false };
+  }
+
+  let best: SpeechSynthesisVoice = persianVoices[0];
+  let bestScore = -999;
+  let bestIsMale = false;
+
+  for (const v of persianVoices) {
+    const haystack = `${v.name || ''} ${v.voiceURI || ''}`;
+    const isMale = MALE_VOICE_HINT_RE.test(haystack);
+    const isFemale = FEMALE_VOICE_HINT_RE.test(haystack);
+    let score = 0;
+    if (isMale) score += 100;
+    if (isFemale) score -= 40;
+    if ((v.lang || '').toLowerCase() === 'fa-ir') score += 15;
+    if (v.localService) score += 5;
+    if (v.default) score += 2;
+    if (score > bestScore) {
+      bestScore = score;
+      best = v;
+      bestIsMale = isMale;
+    }
+  }
+
+  return { voice: best, isMaleMatched: bestIsMale, isPersian: true };
+}
+
+export function getPersianVoiceInfo(): {
+  supported: boolean;
+  voiceName: string | null;
+  isMaleMatched: boolean;
+  isPersian: boolean;
+} {
+  if (!canUseSpeechSynthesis()) {
+    return {
+      supported: false,
+      voiceName: null,
+      isMaleMatched: false,
+      isPersian: false,
+    };
+  }
+  const picked = selectBestPersianMaleVoice();
+  return {
+    supported: true,
+    voiceName: picked.voice?.name || null,
+    isMaleMatched: picked.isMaleMatched,
+    isPersian: picked.isPersian,
+  };
+}
+
+export function speakPersianAnnouncement(
+  text: string,
+  options?: { interrupt?: boolean; delayMs?: number },
+): boolean {
+  if (!canUseSpeechSynthesis()) return false;
+  const cleanText = String(text || '').trim();
+  if (!cleanText) return false;
+
+  const fire = () => {
+    try {
+      const synth = window.speechSynthesis;
+      if (options?.interrupt) {
+        synth.cancel();
+      } else if (synth.paused) {
+        synth.resume();
+      }
+
+      const utterance = new window.SpeechSynthesisUtterance(cleanText);
+      const picked = selectBestPersianMaleVoice();
+      utterance.lang = 'fa-IR';
+      if (picked.voice) {
+        utterance.voice = picked.voice;
+      }
+      // Deeper pitch & measured rate when falling back to a default/non-male Persian voice
+      if (picked.isMaleMatched) {
+        utterance.pitch = 0.92;
+        utterance.rate = 0.98;
+      } else {
+        utterance.pitch = 0.84;
+        utterance.rate = 0.96;
+      }
+      utterance.volume = 1;
+      synth.speak(utterance);
+    } catch {
+      // Never let speech synthesis errors disrupt app operation
+    }
+  };
+
+  const delay = Math.max(0, options?.delayMs ?? 0);
+  if (delay > 0) {
+    window.setTimeout(fire, delay);
+  } else {
+    fire();
+  }
+  return true;
+}
+
+export function announceFiveMinutesLeft(
+  stationNumber: 1 | 2 | 3 | 4,
+  isCoPlayer = false,
+): boolean {
+  const numWord = PERSIAN_NUMBER_WORDS[stationNumber] || String(stationNumber);
+  const subject = isCoPlayer ? `وقت نفر دوم دستگاه ${numWord}` : `دستگاه ${numWord}`;
+  return speakPersianAnnouncement(
+    `${subject}، پنج دقیقه تا پایان زمان باقی مانده است`,
+    { delayMs: 420 },
+  );
+}
+
+export function announceTimeEnded(
+  stationNumber: 1 | 2 | 3 | 4,
+  isCoPlayer = false,
+): boolean {
+  const numWord = PERSIAN_NUMBER_WORDS[stationNumber] || String(stationNumber);
+  const subject = isCoPlayer ? `وقت نفر دوم دستگاه ${numWord}` : `دستگاه ${numWord}`;
+  return speakPersianAnnouncement(
+    `زمان ${subject} به پایان رسید، لطفاً تسویه حساب کنید`,
+    { delayMs: 550 },
+  );
+}
+
+export function announceVoiceTest(): boolean {
+  unlockAudioAndSpeech();
+  return speakPersianAnnouncement(
+    'اعلام صوتی فارسی مستر فیفا گیم فعال است',
+    { interrupt: true },
+  );
+}

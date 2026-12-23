@@ -240,6 +240,9 @@ export async function syncWorkspaceCollectionsToCloud(
         jalaliMonth: safeMonth(tx.jalaliMonth, jDate.slice(0, 7)),
         jalaliTime: safeTime(tx.jalaliTime, fallback.jalaliTime),
         note: String(tx.note || '').slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+        cardId: String(tx.cardId || '').slice(0, 64),
+        cardLabel: String(tx.cardLabel || '').slice(0, 60),
+        adjustmentAmount: clampNum(tx.adjustmentAmount ?? 0, -500000000, 500000000),
         createdAt: serverTimestamp(),
       },
     });
@@ -250,11 +253,17 @@ export async function syncWorkspaceCollectionsToCloud(
     const firstName = String(deb.firstName || '').trim().slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX);
     const lastName = String(deb.lastName || '').trim().slice(0, SCHEMA_LIMITS.LAST_NAME_MAX);
     const phone = toEnglishDigits(deb.phone || '').slice(0, SCHEMA_LIMITS.PHONE_MAX);
-    if (!firstName || !lastName || phone.length < 4) continue;
+    if (!firstName) continue;
     const status =
       deb.status === 'unpaid' || deb.status === 'partial' || deb.status === 'paid'
         ? deb.status
         : 'unpaid';
+    const settledMethod =
+      deb.settledMethod === 'cash' ||
+      deb.settledMethod === 'pos' ||
+      deb.settledMethod === 'card_to_card'
+        ? deb.settledMethod
+        : 'none';
     ops.push({
       ref: doc(db, 'workspaces', workspaceId, 'debtors', deb.id),
       data: {
@@ -265,10 +274,14 @@ export async function syncWorkspaceCollectionsToCloud(
         amount: clampNum(deb.amount, 0, 500000000),
         originalAmount: clampNum(deb.originalAmount, 0, 500000000),
         stationNumber: safeStationNum(deb.stationNumber),
+        durationSeconds: clampNum(deb.durationSeconds ?? 0, 0, 864000),
         jalaliDate: safeDate(deb.jalaliDate, fallback.jalaliDate),
         jalaliTime: safeTime(deb.jalaliTime, fallback.jalaliTime),
         status,
         note: String(deb.note || '').slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+        settledMethod,
+        settledCardId: String(deb.settledCardId || '').slice(0, 64),
+        settledRef: String(deb.settledRef || '').slice(0, SCHEMA_LIMITS.POS_REF_MAX),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       },

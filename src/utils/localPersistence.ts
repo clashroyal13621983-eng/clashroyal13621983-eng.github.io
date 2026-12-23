@@ -7,9 +7,11 @@ import {
   createDefaultCoPlayer,
   createInitialStations,
   DEFAULT_SHOP_SETTINGS,
+  DEFAULT_STATION_COLORS,
   normalizePaymentMethod,
   ROUNDING_STEP_OPTIONS,
   SCHEMA_LIMITS,
+  STATION_TITLE_SIZE_OPTIONS,
   SURFACE_THEMES,
   UI_FONT_EN_OPTIONS,
   UI_FONT_FA_OPTIONS,
@@ -17,6 +19,7 @@ import {
   type AlarmSoundType,
   type AlertCategory,
   type BackgroundId,
+  type BankCardConfig,
   type BrandFontId,
   type BrandSizeId,
   type CoffeeOrderPaymentStatus,
@@ -32,11 +35,15 @@ import {
   type DebtorStatus,
   type ExpenseCategory,
   type ExpenseRecord,
+  type PaymentMethod,
+  type PrepaidMethod,
   type RoundingMode,
   type RoundingStep,
   type ShiftClosingRecord,
   type ShopSettings,
+  type StationColorMap,
   type StationState,
+  type StationTitleSizeId,
   type SurfaceThemeId,
   type TournamentMatch,
   type TournamentRecord,
@@ -70,6 +77,7 @@ export const LOCAL_KEYS = {
   NETWORK_EVENTS: 'mrfifa_network_events_v1',
   LAST_BACKUP_AT: 'mrfifa_last_backup_at_v1',
   KEEP_AWAKE: 'mrfifa_keep_awake_v1',
+  VOICE_ANNOUNCED_FLAGS: 'mrfifa_voice_announced_v1',
 } as const;
 
 export interface LastBackupRecord {
@@ -229,6 +237,59 @@ function normalizeAlarmSound(val: unknown, fallback: AlarmSoundType): AlarmSound
   return fallback;
 }
 
+export function isValidStationTitleSize(val: unknown): val is StationTitleSizeId {
+  return (
+    typeof val === 'string' &&
+    STATION_TITLE_SIZE_OPTIONS.some((opt) => opt.id === val)
+  );
+}
+
+export function sanitizeStationColors(raw: unknown): StationColorMap {
+  const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  return {
+    '1': sanitizeColorHex(src['1'], DEFAULT_STATION_COLORS['1']),
+    '2': sanitizeColorHex(src['2'], DEFAULT_STATION_COLORS['2']),
+    '3': sanitizeColorHex(src['3'], DEFAULT_STATION_COLORS['3']),
+    '4': sanitizeColorHex(src['4'], DEFAULT_STATION_COLORS['4']),
+  };
+}
+
+export function sanitizeBankCards(raw: unknown): BankCardConfig[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BankCardConfig[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const c = item as Partial<BankCardConfig>;
+    const rawId = String(c.id || '')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 64);
+    const id = rawId || `card_${out.length + 1}`;
+    if (seen.has(id)) continue;
+    const label = String(c.label || '').trim().slice(0, 60);
+    const cardNumber = String(c.cardNumber || '')
+      .replace(/\D/g, '')
+      .slice(0, 16);
+    if (!label && !cardNumber) continue;
+    seen.add(id);
+    out.push({ id, label: label || 'کارت بانکی', cardNumber });
+    if (out.length >= 10) break;
+  }
+  return out;
+}
+
+export function isValidPrepaidMethod(val: unknown): val is PrepaidMethod {
+  return (
+    val === 'none' ||
+    val === 'cash' ||
+    val === 'pos' ||
+    val === 'card_to_card' ||
+    val === 'mixed_cash_pos' ||
+    val === 'mixed_cash_card'
+  );
+}
+
 export function sanitizeSettings(raw: unknown): ShopSettings {
   const src =
     raw && typeof raw === 'object' ? (raw as Partial<ShopSettings>) : {};
@@ -280,6 +341,9 @@ export function sanitizeSettings(raw: unknown): ShopSettings {
     soundEnabled: Boolean(
       src.soundEnabled ?? DEFAULT_SHOP_SETTINGS.soundEnabled,
     ),
+    voiceAlertsEnabled: Boolean(
+      src.voiceAlertsEnabled ?? DEFAULT_SHOP_SETTINGS.voiceAlertsEnabled ?? true,
+    ),
     themeColor: sanitizeColorHex(
       src.themeColor,
       DEFAULT_SHOP_SETTINGS.themeColor,
@@ -327,6 +391,11 @@ export function sanitizeSettings(raw: unknown): ShopSettings {
         ),
       ),
     ),
+    stationColors: sanitizeStationColors(src.stationColors),
+    stationTitleSize: isValidStationTitleSize(src.stationTitleSize)
+      ? src.stationTitleSize
+      : DEFAULT_SHOP_SETTINGS.stationTitleSize ?? 'lg',
+    bankCards: sanitizeBankCards(src.bankCards),
   };
 }
 
@@ -404,6 +473,31 @@ export function sanitizeStations(raw: unknown): StationState[] {
         ? Math.max(0, Math.min(999, Math.floor(Number(candidate.extraRounds) || 0)))
         : 0,
       coPlayer: sanitizeCoPlayer(candidate.coPlayer),
+      prepaidAmount: isActive
+        ? Math.max(
+            0,
+            Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(candidate.prepaidAmount) || 0)),
+          )
+        : 0,
+      prepaidMethod:
+        isActive && isValidPrepaidMethod(candidate.prepaidMethod)
+          ? candidate.prepaidMethod
+          : 'none',
+      prepaidCashAmount: isActive
+        ? Math.max(
+            0,
+            Math.min(
+              SCHEMA_LIMITS.MAX_AMOUNT,
+              Math.round(Number(candidate.prepaidCashAmount) || 0),
+            ),
+          )
+        : 0,
+      prepaidCardId: isActive
+        ? String(candidate.prepaidCardId || '').slice(0, 64)
+        : '',
+      prepaidRef: isActive
+        ? String(candidate.prepaidRef || '').slice(0, SCHEMA_LIMITS.POS_REF_MAX)
+        : '',
     };
   });
 }
@@ -493,6 +587,14 @@ export function sanitizeTransactions(raw: unknown): TransactionRecord[] {
       jalaliMonth: String(t.jalaliMonth || '').slice(0, 16),
       jalaliTime: String(t.jalaliTime || '').slice(0, 16),
       note: String(t.note || '').slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+      cardId: typeof t.cardId === 'string' ? t.cardId.slice(0, 64) : '',
+      cardLabel: typeof t.cardLabel === 'string' ? t.cardLabel.slice(0, 60) : '',
+      adjustmentAmount: Number.isFinite(Number(t.adjustmentAmount))
+        ? Math.max(
+            -SCHEMA_LIMITS.MAX_AMOUNT,
+            Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(t.adjustmentAmount))),
+          )
+        : 0,
     });
   }
   return valid;
@@ -523,6 +625,12 @@ export function sanitizeDebtors(raw: unknown): DebtorRecord[] {
         Number(d.originalAmount ?? amount) || 0,
       ),
     );
+    const settledMethod: PaymentMethod | 'none' =
+      d.settledMethod === 'cash' ||
+      d.settledMethod === 'pos' ||
+      d.settledMethod === 'card_to_card'
+        ? d.settledMethod
+        : 'none';
     valid.push({
       id: id.slice(0, 100),
       firstName: String(d.firstName || '').slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
@@ -531,10 +639,17 @@ export function sanitizeDebtors(raw: unknown): DebtorRecord[] {
       amount,
       originalAmount,
       stationNumber,
+      durationSeconds: Math.max(
+        0,
+        Math.min(864000, Math.round(Number(d.durationSeconds) || 0)),
+      ),
       jalaliDate: String(d.jalaliDate || '').slice(0, 20),
       jalaliTime: String(d.jalaliTime || '').slice(0, 16),
       status,
       note: String(d.note || '').slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+      settledMethod,
+      settledCardId: typeof d.settledCardId === 'string' ? d.settledCardId.slice(0, 64) : '',
+      settledRef: typeof d.settledRef === 'string' ? d.settledRef.slice(0, SCHEMA_LIMITS.POS_REF_MAX) : '',
     });
   }
   return valid;

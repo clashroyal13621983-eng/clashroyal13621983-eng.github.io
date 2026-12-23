@@ -11,10 +11,10 @@ import {
   DollarSign,
   Download,
   Fingerprint,
-  Image as ImageIcon,
   KeyRound,
   Loader2,
   Lock,
+  Megaphone,
   Monitor,
   Moon,
   Palette,
@@ -34,18 +34,22 @@ import {
 import {
   ACCENT_COLOR_PRESETS,
   BACKGROUND_COLOR_PRESETS,
-  BACKGROUND_OPTIONS,
   BRAND_COLOR_PRESETS,
   BRAND_FONT_OPTIONS,
   BRAND_SIZE_OPTIONS,
+  DEFAULT_STATION_COLORS,
   ROUNDING_STEP_OPTIONS,
   SCHEMA_LIMITS,
   SHOP_ICON_PATH,
+  STATION_ACCENT_SWATCHES,
+  STATION_TITLE_SIZE_OPTIONS,
   SURFACE_THEMES,
   UI_FONT_EN_OPTIONS,
   UI_FONT_FA_OPTIONS,
+  formatCardNumber,
   type ActivityAlert,
   type BackgroundId,
+  type BankCardConfig,
   type BrandFontId,
   type BrandSizeId,
   type ColorMode,
@@ -57,6 +61,8 @@ import {
   type RoundingStep,
   type ShiftClosingRecord,
   type ShopSettings,
+  type StationColorMap,
+  type StationTitleSizeId,
   type SurfaceThemeId,
   type TransactionRecord,
   type UiFontEnId,
@@ -80,7 +86,11 @@ import {
   setLocalPinHash,
   verifyPinCode,
 } from '../utils/securityLock';
-import { playEndAlarm } from '../utils/sound';
+import {
+  announceVoiceTest,
+  getPersianVoiceInfo,
+  playEndAlarm,
+} from '../utils/sound';
 import { loadAllFontPreviews } from '../utils/fontLoader';
 import { getContrastTextColor, hexToRgba } from '../utils/theme';
 import type { NetworkDiagnosticsState } from '../hooks/useNetworkDiagnostics';
@@ -125,19 +135,44 @@ interface SettingsPanelProps {
   onExportBackup: () => string;
   onRestoreBackup: (data: PersistedAppData) => Promise<void>;
   onDeleteTransaction: (txId: string) => Promise<void>;
+  onUpdateTransaction?: (
+    txId: string,
+    updates: {
+      amount: number;
+      posRef: string;
+      cardId: string;
+      cardLabel: string;
+      note: string;
+    },
+  ) => Promise<void>;
   onAddDebtor: (params: {
     firstName: string;
     lastName: string;
     phone: string;
     amount: number;
     stationNumber: 0 | 1 | 2 | 3 | 4;
+    durationSeconds?: number;
     note: string;
   }) => Promise<void>;
+  onEditDebtor?: (
+    debtorId: string,
+    updates: {
+      firstName: string;
+      lastName: string;
+      phone: string;
+      amount: number;
+      originalAmount: number;
+      stationNumber: 0 | 1 | 2 | 3 | 4;
+      durationSeconds: number;
+      note: string;
+    },
+  ) => Promise<void>;
   onSettleDebtor: (
     debtor: DebtorRecord,
     paidAmount: number,
     method: PaymentMethod,
     posRef?: string,
+    cardId?: string,
   ) => Promise<void>;
   onDeleteDebtor: (debtorId: string) => Promise<void>;
   onAddExpense: (params: {
@@ -229,7 +264,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onExportBackup,
   onRestoreBackup,
   onDeleteTransaction,
+  onUpdateTransaction,
   onAddDebtor,
+  onEditDebtor,
   onSettleDebtor,
   onDeleteDebtor,
   onAddExpense,
@@ -278,6 +315,10 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [posMode, setPosMode] = useState<PosMode>(settings.posMode);
   const [posEndpoint, setPosEndpoint] = useState(settings.posEndpoint);
   const [soundEnabled, setSoundEnabled] = useState(settings.soundEnabled);
+  const [voiceAlertsEnabled, setVoiceAlertsEnabled] = useState(
+    settings.voiceAlertsEnabled ?? true,
+  );
+  const [voiceInfo, setVoiceInfo] = useState(() => getPersianVoiceInfo());
   const [themeColor, setThemeColor] = useState(settings.themeColor);
   const [surfaceTheme, setSurfaceTheme] = useState<SurfaceThemeId>(
     settings.surfaceTheme,
@@ -295,6 +336,21 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [uiFontFa, setUiFontFa] = useState<UiFontFaId>(settings.uiFontFa);
   const [uiFontEn, setUiFontEn] = useState<UiFontEnId>(settings.uiFontEn);
   const [colorMode, setColorMode] = useState<ColorMode>(settings.colorMode ?? 'dark');
+  const [stationColors, setStationColors] = useState<StationColorMap>(
+    settings.stationColors || DEFAULT_STATION_COLORS,
+  );
+  const [stationTitleSize, setStationTitleSize] = useState<StationTitleSizeId>(
+    settings.stationTitleSize || 'lg',
+  );
+  const [bankCards, setBankCards] = useState<BankCardConfig[]>(
+    settings.bankCards || [],
+  );
+  const [newCardLabel, setNewCardLabel] = useState('');
+  const [newCardNumber, setNewCardNumber] = useState('');
+  const [cardError, setCardError] = useState('');
+  const [editingCardId, setEditingCardId] = useState<string | null>(null);
+  const [editCardLabel, setEditCardLabel] = useState('');
+  const [editCardNumber, setEditCardNumber] = useState('');
   const [savedNotice, setSavedNotice] = useState(false);
   const [posTesting, setPosTesting] = useState(false);
   const [posTestResult, setPosTestResult] = useState<{
@@ -331,6 +387,22 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   }, []);
 
   useEffect(() => {
+    const syncVoiceInfo = () => setVoiceInfo(getPersianVoiceInfo());
+    syncVoiceInfo();
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      try {
+        window.speechSynthesis.addEventListener?.('voiceschanged', syncVoiceInfo);
+        return () => {
+          window.speechSynthesis.removeEventListener?.('voiceschanged', syncVoiceInfo);
+        };
+      } catch {
+        // Ignore unsupported listener APIs
+      }
+    }
+    return undefined;
+  }, []);
+
+  useEffect(() => {
     setRate2(String(settings.rate2Controllers));
     setRate3(String(settings.rate3Controllers));
     setRate4(String(settings.rate4Controllers));
@@ -342,6 +414,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     setPosMode(settings.posMode);
     setPosEndpoint(settings.posEndpoint);
     setSoundEnabled(settings.soundEnabled);
+    setVoiceAlertsEnabled(settings.voiceAlertsEnabled ?? true);
     setThemeColor(settings.themeColor);
     setSurfaceTheme(settings.surfaceTheme);
     setBackgroundId(settings.backgroundId);
@@ -354,6 +427,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     setUiFontFa(settings.uiFontFa);
     setUiFontEn(settings.uiFontEn);
     setColorMode(settings.colorMode ?? 'dark');
+    setStationColors(settings.stationColors || DEFAULT_STATION_COLORS);
+    setStationTitleSize(settings.stationTitleSize || 'lg');
+    setBankCards(settings.bankCards || []);
   }, [settings]);
 
   useEffect(() => {
@@ -382,6 +458,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     posMode,
     posEndpoint: posEndpoint.trim().slice(0, SCHEMA_LIMITS.POS_ENDPOINT_MAX),
     soundEnabled,
+    voiceAlertsEnabled,
     themeColor,
     surfaceTheme,
     backgroundId,
@@ -396,6 +473,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     colorMode,
     statsPinHash: settings.statsPinHash || '',
     loyaltyHoursTarget: settings.loyaltyHoursTarget ?? 10,
+    stationColors,
+    stationTitleSize,
+    bankCards,
     ...overrides,
   });
 
@@ -419,6 +499,12 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     if (overrides.uiFontEn) setUiFontEn(overrides.uiFontEn);
     if (overrides.roundingStep) setRoundingStep(overrides.roundingStep);
     if (overrides.colorMode) setColorMode(overrides.colorMode);
+    if (overrides.stationColors) setStationColors(overrides.stationColors);
+    if (overrides.stationTitleSize) setStationTitleSize(overrides.stationTitleSize);
+    if (overrides.bankCards) setBankCards(overrides.bankCards);
+    if (typeof overrides.voiceAlertsEnabled === 'boolean') {
+      setVoiceAlertsEnabled(overrides.voiceAlertsEnabled);
+    }
     await onSaveSettings(buildCurrentSettings(overrides));
   };
 
@@ -660,7 +746,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       {sectionTab === 'debtors' ? (
         <DebtorsPanel
           debtors={debtors}
+          bankCards={bankCards}
           onAddDebtor={onAddDebtor}
+          onEditDebtor={onEditDebtor}
           onSettleDebtor={onSettleDebtor}
           onDeleteDebtor={onDeleteDebtor}
         />
@@ -692,6 +780,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             transactions={transactions}
             settings={settings}
             onDeleteTransaction={onDeleteTransaction}
+            onUpdateTransaction={onUpdateTransaction}
           />
         </Suspense>
       ) : null}
@@ -1063,7 +1152,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </div>
           </div>
 
-          {/* Static Background Color Picker, Optional Static Image Upload & Gallery */}
+          {/* Static Background Color Picker & Optional Custom Image Upload */}
           <div className={`${glassCard} p-4 sm:p-5 space-y-5`}>
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 dark:border-white/10 pb-3">
               <div className="flex items-center gap-2">
@@ -1233,61 +1322,6 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 </button>
               ) : null}
             </div>
-
-            {/* 3. Optional Static Gallery Images (Zero Animation) */}
-            <div className="space-y-2.5">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-700 dark:text-slate-300">
-                <ImageIcon className="w-4 h-4 shrink-0" style={{ color: themeColor }} />
-                <span>تصاویر ثابت آماده (بدون انیمیشن)</span>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3">
-                {BACKGROUND_OPTIONS.map((bg) => {
-                  const selected = backgroundId === bg.id;
-                  return (
-                    <button
-                      key={bg.id}
-                      type="button"
-                      onClick={() => handleInstantUpdate({ backgroundId: bg.id })}
-                      style={
-                        selected
-                          ? {
-                              borderColor: themeColor,
-                              boxShadow: `0 0 0 1px ${themeColor}`,
-                            }
-                          : undefined
-                      }
-                      className={`group relative rounded-xl overflow-hidden border text-right transition-all cursor-pointer bg-slate-900 dark:bg-black/50 ${
-                        selected
-                          ? 'border-slate-900 dark:border-white'
-                          : 'border-slate-300/75 dark:border-white/10 hover:border-slate-400 dark:hover:border-white/30'
-                      }`}
-                    >
-                      <img
-                        src={bg.image}
-                        alt={bg.label}
-                        referrerPolicy="no-referrer"
-                        className="w-full h-24 object-cover"
-                      />
-
-                      <div className="px-3 py-2 flex items-center justify-between gap-2 bg-white/95 dark:bg-[#0b111c]/95 border-t border-slate-200 dark:border-white/10">
-                        <span className="text-xs font-medium text-slate-800 dark:text-slate-100 truncate">
-                          {bg.label}
-                        </span>
-                        {selected ? (
-                          <span
-                            className="w-5 h-5 rounded-full flex items-center justify-center shrink-0"
-                            style={{ backgroundColor: themeColor, color: accentFg }}
-                          >
-                            <Check className="w-3.5 h-3.5" />
-                          </span>
-                        ) : null}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
           </div>
 
           {/* Theme & Color Customizer */}
@@ -1367,6 +1401,352 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 })}
               </div>
             </div>
+          </div>
+
+          {/* Per-Station Accent Colors & Station Title Font Size */}
+          <div className={`${glassCard} p-4 sm:p-5 space-y-5`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200/80 dark:border-white/10 pb-3">
+              <div className="flex items-center gap-2">
+                <Palette className="w-5 h-5" style={{ color: themeColor }} />
+                <div>
+                  <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                    رنگ‌بندی ستون هر دستگاه و اندازه عنوان
+                  </h2>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    برای تشخیص سریع‌تر، هر دستگاه رنگ متمایز خود را دارد و اندازه تیتر بالای ستون قابل تنظیم است
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  void handleInstantUpdate({
+                    stationColors: { ...DEFAULT_STATION_COLORS },
+                  })
+                }
+                className="px-3 py-1.5 rounded-xl bg-slate-200/80 dark:bg-white/5 hover:bg-slate-300 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/15 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                بازگردانی رنگ‌های پیش‌فرض
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                اندازه فونت عدد بالای ستون (۱ تا ۴)
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {STATION_TITLE_SIZE_OPTIONS.map((opt) => {
+                  const selected = stationTitleSize === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() =>
+                        void handleInstantUpdate({ stationTitleSize: opt.id })
+                      }
+                      style={
+                        selected
+                          ? { backgroundColor: themeColor, color: accentFg }
+                          : undefined
+                      }
+                      className={`py-2 px-3 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                        selected
+                          ? 'border-transparent shadow-sm'
+                          : 'border-slate-300/75 dark:border-white/10 text-slate-700 dark:text-slate-300 bg-slate-100/80 dark:bg-black/30 hover:bg-white dark:hover:bg-white/5'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              {(['1', '2', '3', '4'] as const).map((key) => {
+                const currentColor =
+                  stationColors[key] || DEFAULT_STATION_COLORS[key];
+                return (
+                  <div
+                    key={key}
+                    className={`${glassInner} p-3 space-y-2.5`}
+                    style={{ borderTopWidth: '3px', borderTopColor: currentColor }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className="text-sm font-black"
+                        style={{ color: currentColor }}
+                      >
+                        دستگاه شماره <span className="font-digits">{key}</span>
+                      </span>
+                      <label className="inline-flex items-center gap-1 cursor-pointer">
+                        <input
+                          type="color"
+                          aria-label={`رنگ دستگاه شماره ${key}`}
+                          value={currentColor}
+                          onChange={(e) => {
+                            const nextColors = {
+                              ...stationColors,
+                              [key]: e.target.value,
+                            };
+                            void handleInstantUpdate({
+                              stationColors: nextColors,
+                            });
+                          }}
+                          className="w-6 h-6 rounded border-0 bg-transparent cursor-pointer"
+                        />
+                      </label>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {STATION_ACCENT_SWATCHES.map((swatch) => {
+                        const isPick =
+                          currentColor.toLowerCase() === swatch.color.toLowerCase();
+                        return (
+                          <button
+                            key={swatch.color}
+                            type="button"
+                            onClick={() => {
+                              const nextColors = {
+                                ...stationColors,
+                                [key]: swatch.color,
+                              };
+                              void handleInstantUpdate({
+                                stationColors: nextColors,
+                              });
+                            }}
+                            title={swatch.label}
+                            aria-label={`انتخاب رنگ ${swatch.label} برای دستگاه ${key}`}
+                            className={`w-5 h-5 rounded-full border transition-transform cursor-pointer ${
+                              isPick
+                                ? 'scale-110 border-white ring-2 ring-white/50'
+                                : 'border-black/20 hover:scale-110'
+                            }`}
+                            style={{ backgroundColor: swatch.color }}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Bank Cards Management (for Card-to-Card Payments & Reports) */}
+          <div className={`${glassCard} p-4 sm:p-5 space-y-4`}>
+            <div className="flex items-center justify-between gap-2 border-b border-slate-200/80 dark:border-white/10 pb-3">
+              <div className="flex items-center gap-2">
+                <CreditCard className="w-5 h-5 text-violet-500 dark:text-violet-400" />
+                <div>
+                  <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                    مدیریت شماره کارت‌های بانکی (کارت به کارت)
+                  </h2>
+                  <p className="text-xs text-slate-600 dark:text-slate-400">
+                    تا ۱۰ کارت بانکی ثبت کنید تا در پرداخت کارت به کارت انتخاب شوند و جمع واریزی هر کارت در گزارش‌ها تفکیک شود
+                  </p>
+                </div>
+              </div>
+              <span className="font-digits text-xs text-slate-500 dark:text-slate-400">
+                {bankCards.length}/10
+              </span>
+            </div>
+
+            {bankCards.length > 0 ? (
+              <div className="space-y-2">
+                {bankCards.map((card) => {
+                  const isEditing = editingCardId === card.id;
+                  return (
+                    <div
+                      key={card.id}
+                      className={`${glassInner} px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2`}
+                    >
+                      {isEditing ? (
+                        <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
+                          <input
+                            type="text"
+                            maxLength={40}
+                            value={editCardLabel}
+                            onChange={(e) => setEditCardLabel(e.target.value)}
+                            placeholder="نام/عنوان کارت (مثلاً ملت)"
+                            className={`flex-1 min-w-[120px] ${glassInput} px-2.5 py-1.5 text-xs`}
+                          />
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            dir="ltr"
+                            maxLength={24}
+                            value={editCardNumber}
+                            onChange={(e) =>
+                              setEditCardNumber(
+                                toEnglishDigits(e.target.value).replace(
+                                  /[^\d\s-]/g,
+                                  '',
+                                ),
+                              )
+                            }
+                            placeholder="6037-9971-..."
+                            className={`flex-1 min-w-[160px] ${glassInput} px-2.5 py-1.5 text-xs font-digits`}
+                          />
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const digits = toEnglishDigits(
+                                editCardNumber,
+                              ).replace(/[^\d]/g, '');
+                              if (digits.length < 4) {
+                                setCardError(
+                                  'شماره کارت باید حداقل ۴ رقم داشته باشد.',
+                                );
+                                return;
+                              }
+                              setCardError('');
+                              const nextCards = bankCards.map((c) =>
+                                c.id === card.id
+                                  ? {
+                                      ...c,
+                                      label: editCardLabel.trim().slice(0, 40),
+                                      cardNumber: digits.slice(0, 20),
+                                    }
+                                  : c,
+                              );
+                              await handleInstantUpdate({
+                                bankCards: nextCards,
+                              });
+                              setEditingCardId(null);
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+                          >
+                            ذخیره
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingCardId(null);
+                              setCardError('');
+                            }}
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-200/80 dark:bg-white/10 text-xs text-slate-700 dark:text-slate-200 cursor-pointer"
+                          >
+                            انصراف
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                              {card.label || 'کارت بانکی'}
+                            </div>
+                            <div
+                              dir="ltr"
+                              className="font-digits text-xs text-violet-700 dark:text-violet-300 text-right mt-0.5"
+                            >
+                              {formatCardNumber(card.cardNumber)}
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCardId(card.id);
+                                setEditCardLabel(card.label);
+                                setEditCardNumber(card.cardNumber);
+                                setCardError('');
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-sky-500/12 hover:bg-sky-500/22 border border-sky-500/30 text-[11px] font-bold text-sky-700 dark:text-sky-200 cursor-pointer"
+                            >
+                              ویرایش
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const nextCards = bankCards.filter(
+                                  (c) => c.id !== card.id,
+                                );
+                                await handleInstantUpdate({
+                                  bankCards: nextCards,
+                                });
+                              }}
+                              title="حذف کارت"
+                              className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="text-xs text-slate-500 dark:text-slate-400 text-center py-3">
+                هنوز کارت بانکی ثبت نشده است.
+              </div>
+            )}
+
+            {bankCards.length < 10 ? (
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-2 border-t border-slate-200/80 dark:border-white/10">
+                <input
+                  type="text"
+                  maxLength={40}
+                  value={newCardLabel}
+                  onChange={(e) => setNewCardLabel(e.target.value)}
+                  placeholder="نام/بانک کارت (مثلاً ملی علی)"
+                  className={`sm:col-span-4 ${glassInput} px-3 py-2 text-xs`}
+                />
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  dir="ltr"
+                  maxLength={24}
+                  value={newCardNumber}
+                  onChange={(e) =>
+                    setNewCardNumber(
+                      toEnglishDigits(e.target.value).replace(/[^\d\s-]/g, ''),
+                    )
+                  }
+                  placeholder="6037 9971 1234 5678"
+                  className={`sm:col-span-6 ${glassInput} px-3 py-2 text-xs font-digits`}
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const digits = toEnglishDigits(newCardNumber).replace(
+                      /[^\d]/g,
+                      '',
+                    );
+                    if (digits.length < 4) {
+                      setCardError(
+                        'شماره کارت باید حداقل ۴ رقم (یا ۱۶ رقم) باشد.',
+                      );
+                      return;
+                    }
+                    setCardError('');
+                    const nextCard: BankCardConfig = {
+                      id: `card_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                      label:
+                        newCardLabel.trim().slice(0, 40) ||
+                        `کارت ${bankCards.length + 1}`,
+                      cardNumber: digits.slice(0, 20),
+                    };
+                    await handleInstantUpdate({
+                      bankCards: [...bankCards, nextCard],
+                    });
+                    setNewCardLabel('');
+                    setNewCardNumber('');
+                  }}
+                  style={{ backgroundColor: themeColor, color: accentFg }}
+                  className="sm:col-span-2 py-2 px-3 rounded-xl text-xs font-bold shadow-sm hover:brightness-110 active:scale-95 transition-all cursor-pointer"
+                >
+                  افزودن کارت
+                </button>
+              </div>
+            ) : null}
+
+            {cardError ? (
+              <div className="text-xs text-rose-600 dark:text-rose-300 font-semibold">
+                {cardError}
+              </div>
+            ) : null}
           </div>
 
           {/* Hourly Rate Settings */}
@@ -1698,6 +2078,67 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 }`}
               >
                 {soundEnabled ? 'زنگ پایان فعال است' : 'کل زنگ‌ها بی‌صداست'}
+              </button>
+            </div>
+          </div>
+
+          {/* Persian Voice Announcements (Web Speech API, male voice priority) */}
+          <div className={`${glassCard} p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4`}>
+            <div className="flex items-start gap-3">
+              <Megaphone className="w-5 h-5 text-cyan-500 dark:text-cyan-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <div className="text-sm font-bold text-slate-900 dark:text-white">
+                  اعلام صوتی فارسی
+                </div>
+                <div className="text-xs text-slate-600 dark:text-slate-400">
+                  پخش یک‌باره پیام صوتی ۵ دقیقه مانده و پایان زمان (شامل وقت نفر دوم) با اولویت صدای مرد فارسی
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400/90">
+                  {!voiceInfo.supported
+                    ? 'مرورگر این دستگاه از اعلام صوتی پشتیبانی نمی‌کند.'
+                    : voiceInfo.isPersian && voiceInfo.isMaleMatched && voiceInfo.voiceName
+                      ? `صدای انتخاب‌شده: ${voiceInfo.voiceName} (مرد فارسی)`
+                      : voiceInfo.isPersian && voiceInfo.voiceName
+                        ? `صدای انتخاب‌شده: ${voiceInfo.voiceName} (تنظیم بم‌تر برای لحن مردانه)`
+                        : 'صدای فارسی اختصاصی یافت نشد؛ از خروجی پیش‌فرض مرورگر با لحن بم‌تر استفاده می‌شود.'}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={!voiceInfo.supported}
+                onClick={() => {
+                  announceVoiceTest();
+                  setVoiceInfo(getPersianVoiceInfo());
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300/80 dark:border-white/15 bg-slate-100/80 dark:bg-black/40 hover:bg-white dark:hover:bg-white/10 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              >
+                <Volume2 className="w-4 h-4 text-cyan-500 dark:text-cyan-400" />
+                <span>تست اعلام صوتی</span>
+              </button>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={voiceAlertsEnabled}
+                onClick={() => {
+                  const next = !voiceAlertsEnabled;
+                  void handleInstantUpdate({ voiceAlertsEnabled: next });
+                }}
+                style={
+                  voiceAlertsEnabled
+                    ? { backgroundColor: themeColor, color: accentFg }
+                    : undefined
+                }
+                className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-all active:scale-95 cursor-pointer ${
+                  voiceAlertsEnabled
+                    ? 'shadow-sm'
+                    : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300 dark:border-white/10'
+                }`}
+              >
+                {voiceAlertsEnabled ? 'اعلام صوتی روشن است' : 'اعلام صوتی خاموش است'}
               </button>
             </div>
           </div>

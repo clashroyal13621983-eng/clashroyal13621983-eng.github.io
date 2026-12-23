@@ -24,6 +24,8 @@ import {
 import {
   PAYMENT_METHOD_OPTIONS,
   SCHEMA_LIMITS,
+  formatCardNumber,
+  getCardShortLabel,
   getPaymentMethodLabel,
   type CustomerRecord,
   type PaymentMethod,
@@ -66,6 +68,9 @@ export interface SplitPaymentParams extends CheckoutLoyaltyPayload {
   debtAmount: number;
   elapsedSeconds: number;
   posRef: string;
+  cardId?: string;
+  cardLabel?: string;
+  adjustmentAmount?: number;
   note: string;
   firstName: string;
   lastName: string;
@@ -84,6 +89,9 @@ interface CheckoutModalProps {
       finalAmount: number;
       elapsedSeconds: number;
       posRef: string;
+      cardId?: string;
+      cardLabel?: string;
+      adjustmentAmount?: number;
       note: string;
     } & CheckoutLoyaltyPayload,
   ) => Promise<void>;
@@ -94,6 +102,7 @@ interface CheckoutModalProps {
       lastName: string;
       phone: string;
       amount: number;
+      elapsedSeconds?: number;
       note: string;
     } & CheckoutLoyaltyPayload,
   ) => Promise<void>;
@@ -124,6 +133,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [customerPhone, setCustomerPhone] = useState<string>('');
   const [addToCreditAccount, setAddToCreditAccount] = useState<boolean>(true);
   const [posRef, setPosRef] = useState<string>('');
+  const [selectedCardId, setSelectedCardId] = useState<string>('');
+  const [roundToFullHour, setRoundToFullHour] = useState<boolean>(false);
+  const [manualAdjAmount, setManualAdjAmount] = useState<number>(0);
   const [posMessage, setPosMessage] = useState<string>('');
   const [posLoading, setPosLoading] = useState<boolean>(false);
   const [note, setNote] = useState<string>('');
@@ -180,6 +192,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     );
     const extraRoundUnit = Math.max(0, Number(settings.extraRoundPrice) || 0);
     const extraRoundsAmt = extraRoundsCount * extraRoundUnit;
+    const prepaidAmt = Math.max(
+      0,
+      Math.round(Number(request.station.prepaidAmount) || 0),
+    );
     const subtotal = Math.max(
       0,
       Math.round(request.liveAmount + coAmt + buffetAmt + extraRoundsAmt),
@@ -205,18 +221,23 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       ? Math.max(0, Math.min(100, Math.round(matched.defaultDiscountPercent || 0)))
       : 0;
 
+    setRoundToFullHour(false);
+    setManualAdjAmount(0);
+    const cards = settings.bankCards || [];
+    setSelectedCardId(request.station.prepaidCardId || cards[0]?.id || '');
+
     setRedeemFreeHour(false);
     if (vipPct > 0) {
       setDiscountType('percent');
       setDiscountInput(String(vipPct));
       setShowDiscount(true);
       const vipDiscount = Math.round((subtotal * vipPct) / 100);
-      setFinalAmount(String(Math.max(0, subtotal - vipDiscount)));
+      setFinalAmount(String(Math.max(0, subtotal - vipDiscount - prepaidAmt)));
     } else {
       setDiscountType('amount');
       setDiscountInput('');
       setShowDiscount(hasFreeHour);
-      setFinalAmount(String(subtotal));
+      setFinalAmount(String(Math.max(0, subtotal - prepaidAmt)));
     }
 
     setSaveNewCustomer(false);
@@ -238,6 +259,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         : buffetAmt > 0
           ? `بوفه (${formatToman(buffetAmt)} تومان)`
           : '',
+      prepaidAmt > 0
+        ? `کسر پیش‌پرداخت: ${formatToman(prepaidAmt)} ت`
+        : '',
     ]
       .filter(Boolean)
       .join(' | ');
@@ -251,7 +275,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setSubmitting(false);
     setShowReceipt(false);
     setCopiedReceipt(false);
-  }, [request, settings.extraRoundPrice, settings.loyaltyHoursTarget]);
+  }, [request, settings.extraRoundPrice, settings.loyaltyHoursTarget, settings.bankCards]);
 
   const rawCustomerName = (request?.station.customerName || '').trim();
   const matchedCustomer = useMemo(() => {
@@ -276,12 +300,35 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   );
   const extraUnit = Math.max(0, Number(settings.extraRoundPrice) || 0);
   const extraAmt = extraCount * extraUnit;
+  const prepaidAmt = Math.max(
+    0,
+    Math.round(Number(request.station.prepaidAmount) || 0),
+  );
+  const bankCards = settings.bankCards || [];
+  const selectedCard =
+    bankCards.find((c) => c.id === selectedCardId) || bankCards[0] || null;
+  const elapsedMinutes = request.elapsedSeconds / 60;
+  const isInHourRoundingWindow = elapsedMinutes >= 48 && elapsedMinutes <= 51;
+  const freeHourValue = Math.max(
+    0,
+    Math.round(getHourlyRate(request.station.controllers, settings)),
+  );
+  const effectiveLiveAmount =
+    roundToFullHour && isInHourRoundingWindow
+      ? Math.max(request.liveAmount, freeHourValue)
+      : request.liveAmount;
   const baseSubtotal = Math.max(
     0,
-    Math.round(request.liveAmount + coAmt + buffetAmt + extraAmt),
+    Math.round(effectiveLiveAmount + coAmt + buffetAmt + extraAmt),
   );
   const hasBreakdown =
-    coAmt > 0 || coSecs > 0 || buffetAmt > 0 || extraAmt > 0;
+    coAmt > 0 ||
+    coSecs > 0 ||
+    buffetAmt > 0 ||
+    extraAmt > 0 ||
+    prepaidAmt > 0 ||
+    manualAdjAmount > 0 ||
+    roundToFullHour;
 
   const freeHoursAvailable = matchedCustomer
     ? Math.floor((matchedCustomer.loyaltyMinutes || 0) / loyaltyTargetMinutes)
@@ -289,29 +336,32 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const loyaltyRemainderMinutes = matchedCustomer
     ? (matchedCustomer.loyaltyMinutes || 0) % loyaltyTargetMinutes
     : 0;
-  const freeHourValue = Math.max(
-    0,
-    Math.round(getHourlyRate(request.station.controllers, settings)),
-  );
 
   const computeDiscountBreakdown = (
     useFree: boolean,
     dType: 'amount' | 'percent',
     dInput: string,
+    subOverride?: number,
+    adjOverride?: number,
   ) => {
-    const freeDisc = useFree ? Math.min(baseSubtotal, freeHourValue) : 0;
-    const afterFree = Math.max(0, baseSubtotal - freeDisc);
+    const sub = subOverride ?? baseSubtotal;
+    const adj = adjOverride ?? manualAdjAmount;
+    const freeDisc = useFree ? Math.min(sub, freeHourValue) : 0;
+    const afterFree = Math.max(0, sub - freeDisc);
     const rawNum = Number(toEnglishDigits(dInput).replace(/[^\d]/g, '')) || 0;
     const manualDisc =
       dType === 'percent'
         ? Math.round((afterFree * Math.min(100, rawNum)) / 100)
         : Math.min(afterFree, rawNum);
-    const totalDisc = Math.min(baseSubtotal, freeDisc + manualDisc);
+    const totalDisc = Math.min(sub, freeDisc + manualDisc);
     return {
       freeDisc,
       manualDisc,
       totalDisc,
-      net: Math.max(0, baseSubtotal - totalDisc),
+      net: Math.max(
+        0,
+        Math.min(SCHEMA_LIMITS.MAX_AMOUNT, sub - totalDisc - prepaidAmt + adj),
+      ),
     };
   };
 
@@ -326,8 +376,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     useFree: boolean,
     dType: 'amount' | 'percent',
     dInput: string,
+    subOverride?: number,
+    adjOverride?: number,
   ) => {
-    const next = computeDiscountBreakdown(useFree, dType, dInput);
+    const next = computeDiscountBreakdown(useFree, dType, dInput, subOverride, adjOverride);
     setFinalAmount(String(next.net));
   };
 
@@ -350,6 +402,26 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   const stamp = getJalaliStamp(new Date());
 
+  const getSelectedCardPayload = (needsCard: boolean) =>
+    needsCard && selectedCard
+      ? {
+          cardId: selectedCard.id,
+          cardLabel: getCardShortLabel(selectedCard),
+        }
+      : {};
+
+  const buildNoteWithAdjustments = (baseNote: string): string => {
+    const tags: string[] = [];
+    if (roundToFullHour && isInHourRoundingWindow) {
+      tags.push('رند زمان به ۱ ساعت');
+    }
+    if (manualAdjAmount > 0) {
+      tags.push(`گرد/افزایش دستی: +${formatToman(manualAdjAmount)} ت`);
+    }
+    const merged = [baseNote.trim(), ...tags].filter(Boolean).join(' | ');
+    return merged.slice(0, SCHEMA_LIMITS.TX_NOTE_MAX);
+  };
+
   const buildLoyaltyPayload = (): CheckoutLoyaltyPayload => ({
     discountAmount: totalDiscount,
     redeemedFreeHour: redeemFreeHour && freeHoursAvailable > 0,
@@ -366,7 +438,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       `فاکتور گیم‌نت MRFIFA GAME — دستگاه ${request.station.stationNumber}`,
       `تاریخ: ${stamp.jalaliDate} — ساعت: ${stamp.jalaliTime}`,
       rawCustomerName ? `مشتری: ${rawCustomerName}` : '',
-      `نفر اول (${request.station.controllers} دسته / ${formatDurationHMS(request.elapsedSeconds)}): ${formatToman(request.liveAmount)} تومان`,
+      `نفر اول (${request.station.controllers} دسته / ${formatDurationHMS(request.elapsedSeconds)}${roundToFullHour && isInHourRoundingWindow ? ' · رند به ۱ ساعت' : ''}): ${formatToman(effectiveLiveAmount)} تومان`,
       coAmt > 0 || coSecs > 0
         ? `وقت نفر دوم / هم‌بازی (${formatDurationHMS(coSecs)}): ${formatToman(coAmt)} تومان`
         : '',
@@ -382,6 +454,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       discountBreakdown.manualDisc > 0
         ? `تخفیف${discountType === 'percent' ? ` (${discountInput}%)` : ''}: -${formatToman(discountBreakdown.manualDisc)} تومان`
         : '',
+      prepaidAmt > 0
+        ? `پیش‌پرداخت ثبت‌شده قبل شروع: -${formatToman(prepaidAmt)} تومان`
+        : '',
+      manualAdjAmount > 0
+        ? `تعدیل / گرد کردن دستی: +${formatToman(manualAdjAmount)} تومان`
+        : '',
       isDebt
         ? 'روش تسویه: ثبت در دفتر بدهکاران'
         : splitEnabled
@@ -393,8 +471,13 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         ? `  - کارت به کارت: ${formatToman(cardLeg)} تومان`
         : '',
       splitEnabled && debtLeg > 0 ? `  - بدهکار: ${formatToman(debtLeg)} تومان` : '',
+      ((!isDebt && !splitEnabled && activeMethod === 'card_to_card') ||
+        (splitEnabled && cardLeg > 0)) &&
+      selectedCard
+        ? `کارت مقصد: ${getCardShortLabel(selectedCard)}`
+        : '',
       posRef.trim() ? `شماره پیگیری / کارت: ${posRef.trim()}` : '',
-      `مبلغ نهایی: ${formatToman(parsedAmount)} تومان`,
+      `مبلغ نهایی قابل پرداخت: ${formatToman(parsedAmount)} تومان`,
     ].filter(Boolean);
     return lines.join('\n');
   };
@@ -430,7 +513,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           finalAmount: parsedAmount,
           elapsedSeconds: request.elapsedSeconds,
           posRef: res.posRef,
-          note: note.trim().slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+          adjustmentAmount: manualAdjAmount || undefined,
+          note: buildNoteWithAdjustments(note),
           ...buildLoyaltyPayload(),
         });
       } finally {
@@ -452,21 +536,29 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
   };
 
+  const applyMixedPreset = (secondLeg: 'pos' | 'card') => {
+    setErrorMsg('');
+    const halfCash = Math.floor(parsedAmount / 2);
+    const remainder = Math.max(0, parsedAmount - halfCash);
+    setSplitCash(String(halfCash));
+    setSplitPos(secondLeg === 'pos' ? String(remainder) : '0');
+    setSplitCard(secondLeg === 'card' ? String(remainder) : '0');
+    setSplitDebt('0');
+    setIsSplit(true);
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
     const loyaltyPayload = buildLoyaltyPayload();
+    const finalNote = buildNoteWithAdjustments(note);
 
     if (isDebt) {
-      if (!firstName.trim() || !lastName.trim()) {
-        setErrorMsg('نام و نام خانوادگی بدهکار را وارد کنید.');
+      if (!firstName.trim()) {
+        setErrorMsg('نام مشتری/بدهکار را وارد کنید.');
         return;
       }
       const cleanPhone = toEnglishDigits(phone).trim();
-      if (cleanPhone.length < SCHEMA_LIMITS.PHONE_MIN) {
-        setErrorMsg('شماره تلفن معتبر وارد کنید.');
-        return;
-      }
       setSubmitting(true);
       try {
         await onConfirmDebtor({
@@ -475,7 +567,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           lastName: lastName.trim().slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
           phone: cleanPhone.slice(0, SCHEMA_LIMITS.PHONE_MAX),
           amount: parsedAmount,
-          note: note.trim().slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+          elapsedSeconds: request.elapsedSeconds,
+          note: finalNote.slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
           ...loyaltyPayload,
         });
       } catch {
@@ -494,16 +587,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         );
         return;
       }
-      if (debtLeg > 0) {
-        if (!firstName.trim() || !lastName.trim()) {
-          setErrorMsg('برای بخش بدهکار، نام و نام خانوادگی را وارد کنید.');
-          return;
-        }
-        const cleanPhone = toEnglishDigits(phone).trim();
-        if (cleanPhone.length < SCHEMA_LIMITS.PHONE_MIN) {
-          setErrorMsg('برای بخش بدهکار، شماره تلفن حداقل ۴ رقم باشد.');
-          return;
-        }
+      if (debtLeg > 0 && !firstName.trim()) {
+        setErrorMsg('برای بخش بدهکار، نام را وارد کنید.');
+        return;
       }
       setSubmitting(true);
       try {
@@ -518,7 +604,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             posLeg > 0 || cardLeg > 0
               ? toEnglishDigits(posRef).trim().slice(0, SCHEMA_LIMITS.POS_REF_MAX)
               : '',
-          note: note.trim().slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+          ...getSelectedCardPayload(cardLeg > 0),
+          adjustmentAmount: manualAdjAmount || undefined,
+          note: finalNote,
           firstName: firstName.trim().slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
           lastName: lastName.trim().slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
           phone: toEnglishDigits(phone).trim().slice(0, SCHEMA_LIMITS.PHONE_MAX),
@@ -542,7 +630,9 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           activeMethod === 'pos' || activeMethod === 'card_to_card'
             ? toEnglishDigits(posRef).trim().slice(0, SCHEMA_LIMITS.POS_REF_MAX)
             : '',
-        note: note.trim().slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
+        ...getSelectedCardPayload(activeMethod === 'card_to_card'),
+        adjustmentAmount: manualAdjAmount || undefined,
+        note: finalNote,
         ...loyaltyPayload,
       });
     } catch {
@@ -625,10 +715,11 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             <div className="rounded-xl bg-amber-500/15 dark:bg-amber-500/10 border border-amber-400/35 p-3 text-xs space-y-1.5">
               <div className="flex items-center justify-between text-slate-700 dark:text-slate-300">
                 <span>
-                  هزینه نفر اول (<span className="font-digits">{formatDurationHMS(request.elapsedSeconds)}</span>):
+                  هزینه نفر اول (<span className="font-digits">{formatDurationHMS(request.elapsedSeconds)}</span>
+                  {roundToFullHour && isInHourRoundingWindow ? ' · رند ۱ ساعت' : ''}):
                 </span>
                 <span className="font-digits font-bold">
-                  {formatToman(request.liveAmount)} تومان
+                  {formatToman(effectiveLiveAmount)} تومان
                 </span>
               </div>
               {coAmt > 0 || coSecs > 0 ? (
@@ -668,7 +759,61 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   </span>
                 </div>
               ) : null}
+              {prepaidAmt > 0 ? (
+                <div className="flex items-center justify-between gap-2 text-sky-800 dark:text-sky-300 pt-1 border-t border-amber-400/25">
+                  <span>کسر پیش‌پرداخت قبلی (ثبت‌شده قبل شروع):</span>
+                  <span className="font-digits font-bold shrink-0">
+                    -{formatToman(prepaidAmt)} تومان
+                  </span>
+                </div>
+              ) : null}
+              {manualAdjAmount > 0 ? (
+                <div className="flex items-center justify-between gap-2 text-violet-800 dark:text-violet-300">
+                  <span>تعدیل / گرد کردن دستی:</span>
+                  <span className="font-digits font-bold shrink-0">
+                    +{formatToman(manualAdjAmount)} تومان
+                  </span>
+                </div>
+              ) : null}
             </div>
+          ) : null}
+
+          {isInHourRoundingWindow ? (
+            <button
+              type="button"
+              onClick={() => {
+                const next = !roundToFullHour;
+                setRoundToFullHour(next);
+                const nextLive = next
+                  ? Math.max(request.liveAmount, freeHourValue)
+                  : request.liveAmount;
+                const nextSub = Math.max(
+                  0,
+                  Math.round(nextLive + coAmt + buffetAmt + extraAmt),
+                );
+                recalcFinalAmount(
+                  redeemFreeHour,
+                  discountType,
+                  discountInput,
+                  nextSub,
+                  manualAdjAmount,
+                );
+              }}
+              className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                roundToFullHour
+                  ? 'bg-amber-500 text-slate-950 border-amber-400 shadow-sm'
+                  : 'bg-amber-500/12 hover:bg-amber-500/22 border-amber-500/40 text-amber-800 dark:text-amber-200'
+              }`}
+            >
+              <span>
+                {roundToFullHour
+                  ? 'لغو گرد کردن به ۱ ساعت کامل'
+                  : 'گرد کردن زمان (۴۸ تا ۵۱ دقیقه) به ۱ ساعت کامل'}
+              </span>
+              <span className="font-digits shrink-0">
+                {formatToman(freeHourValue)} ت
+              </span>
+            </button>
           ) : null}
 
           {/* Compact Collapsible Discount & Loyalty Row */}
@@ -851,6 +996,25 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   </button>
                 ) : null}
               </div>
+
+              {onConfirmSplitPayment ? (
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => applyMixedPreset('pos')}
+                    className="py-1.5 px-2 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-[11px] font-bold text-sky-800 dark:text-sky-200 transition-colors cursor-pointer truncate"
+                  >
+                    نصف نقد + نصف پوز کارت
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyMixedPreset('card')}
+                    className="py-1.5 px-2 rounded-lg bg-violet-500/10 hover:bg-violet-500/20 border border-violet-500/30 text-[11px] font-bold text-violet-800 dark:text-violet-200 transition-colors cursor-pointer truncate"
+                  >
+                    نصف نقد + نصف کارت به کارت
+                  </button>
+                </div>
+              ) : null}
 
               {!splitEnabled ? (
                 <div className="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="روش پرداخت">
@@ -1039,6 +1203,54 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 گرد بالا <span className="font-digits">1,000</span>
               </button>
             </div>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setManualAdjAmount((prev) => prev + 20000);
+                  setFinalAmount(
+                    String(Math.min(SCHEMA_LIMITS.MAX_AMOUNT, parsedAmount + 20000)),
+                  );
+                }}
+                className="py-1.5 px-2 rounded-lg bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/35 text-[11px] font-bold text-violet-800 dark:text-violet-200 transition-colors cursor-pointer font-digits"
+              >
+                +۲۰,۰۰۰ تومان
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setManualAdjAmount((prev) => prev + 30000);
+                  setFinalAmount(
+                    String(Math.min(SCHEMA_LIMITS.MAX_AMOUNT, parsedAmount + 30000)),
+                  );
+                }}
+                className="py-1.5 px-2 rounded-lg bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/35 text-[11px] font-bold text-violet-800 dark:text-violet-200 transition-colors cursor-pointer font-digits"
+              >
+                +۳۰,۰۰۰ تومان
+              </button>
+            </div>
+            {manualAdjAmount > 0 ? (
+              <div className="flex items-center justify-between text-[11px] text-violet-700 dark:text-violet-300 bg-violet-500/10 border border-violet-500/25 rounded-lg px-2.5 py-1">
+                <span>
+                  افزایش دستی اعمال‌شده:{' '}
+                  <span className="font-digits font-bold">
+                    +{formatToman(manualAdjAmount)} تومان
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const prevAdj = manualAdjAmount;
+                    setManualAdjAmount(0);
+                    setFinalAmount(String(Math.max(0, parsedAmount - prevAdj)));
+                  }}
+                  className="font-bold underline cursor-pointer"
+                >
+                  حذف
+                </button>
+              </div>
+            ) : null}
           </div>
 
           {/* POS Terminal Bridge Action */}
@@ -1100,9 +1312,32 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             </div>
           ) : null}
 
-          {/* Card-to-Card Optional Reference Field (Only when card_to_card is active) */}
+          {/* Card-to-Card Bank Card Selector & Optional Reference Field */}
           {!isDebt && !splitEnabled && activeMethod === 'card_to_card' ? (
-            <div className="space-y-2 bg-emerald-500/10 dark:bg-emerald-950/25 border border-emerald-500/35 rounded-xl p-3.5">
+            <div className="space-y-2.5 bg-emerald-500/10 dark:bg-emerald-950/25 border border-emerald-500/35 rounded-xl p-3.5">
+              {bankCards.length > 0 ? (
+                <label className="block">
+                  <span className="block text-xs font-medium text-emerald-800 dark:text-emerald-200 mb-1.5">
+                    کارت بانکی مقصد
+                  </span>
+                  <select
+                    value={selectedCard?.id || ''}
+                    onChange={(e) => setSelectedCardId(e.target.value)}
+                    className="w-full bg-white dark:bg-black/45 border border-emerald-400/50 dark:border-emerald-500/35 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                  >
+                    {bankCards.map((card) => (
+                      <option
+                        key={card.id}
+                        value={card.id}
+                        className="bg-white dark:bg-[#0f1724] text-slate-900 dark:text-white"
+                      >
+                        {card.label ? `${card.label} — ` : ''}
+                        {formatCardNumber(card.cardNumber)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
               <label className="block">
                 <span className="block text-xs font-medium text-emerald-800 dark:text-emerald-200 mb-1.5">
                   ۴ رقم آخر کارت یا شماره پیگیری (اختیاری)
@@ -1119,21 +1354,46 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
             </div>
           ) : null}
 
-          {/* Split POS / Card-to-Card optional ref */}
+          {/* Split POS / Card-to-Card bank card & optional ref */}
           {splitEnabled && (posLeg > 0 || cardLeg > 0) ? (
-            <label className="block">
-              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                ۴ رقم آخر کارت یا شماره پیگیری (اختیاری)
-              </span>
-              <input
-                type="text"
-                maxLength={SCHEMA_LIMITS.POS_REF_MAX}
-                placeholder="مثلاً 4821"
-                value={posRef}
-                onChange={(e) => setPosRef(toEnglishDigits(e.target.value))}
-                className="w-full bg-white dark:bg-black/45 border border-slate-300 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-digits text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
-              />
-            </label>
+            <div className="space-y-2">
+              {cardLeg > 0 && bankCards.length > 0 ? (
+                <label className="block">
+                  <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    کارت بانکی مقصد (سهم کارت به کارت)
+                  </span>
+                  <select
+                    value={selectedCard?.id || ''}
+                    onChange={(e) => setSelectedCardId(e.target.value)}
+                    className="w-full bg-white dark:bg-black/45 border border-slate-300 dark:border-white/15 rounded-xl px-3 py-2 text-xs text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                  >
+                    {bankCards.map((card) => (
+                      <option
+                        key={card.id}
+                        value={card.id}
+                        className="bg-white dark:bg-[#0f1724] text-slate-900 dark:text-white"
+                      >
+                        {card.label ? `${card.label} — ` : ''}
+                        {formatCardNumber(card.cardNumber)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
+              <label className="block">
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  ۴ رقم آخر کارت یا شماره پیگیری (اختیاری)
+                </span>
+                <input
+                  type="text"
+                  maxLength={SCHEMA_LIMITS.POS_REF_MAX}
+                  placeholder="مثلاً 4821"
+                  value={posRef}
+                  onChange={(e) => setPosRef(toEnglishDigits(e.target.value))}
+                  className="w-full bg-white dark:bg-black/45 border border-slate-300 dark:border-white/15 rounded-xl px-3 py-2 text-xs font-digits text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-emerald-500"
+                />
+              </label>
+            </div>
           ) : null}
 
           {/* Debtor Extra Fields */}
@@ -1153,11 +1413,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                 </label>
                 <label className="block">
                   <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
-                    نام خانوادگی
+                    نام خانوادگی (اختیاری)
                   </span>
                   <input
                     type="text"
-                    required
                     maxLength={SCHEMA_LIMITS.LAST_NAME_MAX}
                     value={lastName}
                     onChange={(e) => setLastName(e.target.value)}
@@ -1167,11 +1426,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </div>
               <label className="block">
                 <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
-                  شماره تلفن
+                  شماره تلفن (اختیاری)
                 </span>
                 <input
                   type="tel"
-                  required
                   maxLength={SCHEMA_LIMITS.PHONE_MAX}
                   placeholder="09123456789"
                   value={phone}
@@ -1271,7 +1529,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                         نفر اول (<span className="font-digits">{request.station.controllers}</span> دسته ·{' '}
                         <span className="font-digits">{formatDurationHMS(request.elapsedSeconds)}</span>)
                       </span>
-                      <span className="font-digits font-bold">{formatToman(request.liveAmount)} ت</span>
+                      <span className="font-digits font-bold">{formatToman(effectiveLiveAmount)} ت</span>
                     </div>
                     {coAmt > 0 || coSecs > 0 ? (
                       <div className="flex items-center justify-between">
@@ -1312,6 +1570,22 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                         </span>
                         <span className="font-digits font-bold">
                           -{formatToman(discountBreakdown.manualDisc)} ت
+                        </span>
+                      </div>
+                    ) : null}
+                    {prepaidAmt > 0 ? (
+                      <div className="flex items-center justify-between text-sky-700 dark:text-sky-300">
+                        <span>پیش‌پرداخت قبلی</span>
+                        <span className="font-digits font-bold">
+                          -{formatToman(prepaidAmt)} ت
+                        </span>
+                      </div>
+                    ) : null}
+                    {manualAdjAmount > 0 ? (
+                      <div className="flex items-center justify-between text-violet-700 dark:text-violet-300">
+                        <span>تعدیل / گرد کردن دستی</span>
+                        <span className="font-digits font-bold">
+                          +{formatToman(manualAdjAmount)} ت
                         </span>
                       </div>
                     ) : null}

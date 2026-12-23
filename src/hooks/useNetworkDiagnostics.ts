@@ -5,9 +5,14 @@ import {
   waitForPendingWrites,
   type SnapshotMetadata,
 } from 'firebase/firestore';
-import { db } from '../firebase';
+import { db, isTransientNetworkError } from '../firebase';
 import { getJalaliStamp } from '../utils/jalali';
 import { LOCAL_KEYS, safeSetLocalStorage } from '../utils/localPersistence';
+import {
+  flushAllDebouncedWrites,
+  getPendingDebouncedCount,
+  subscribeDebouncedQueue,
+} from '../utils/debouncedCloudSync';
 
 export type SyncChannelKey =
   | 'settings'
@@ -32,6 +37,7 @@ export interface SyncChannelStatus {
   lastUpdatedMs: number | null;
   count: number;
   hasError: boolean;
+  transientError?: boolean;
 }
 
 export const SYNC_CHANNEL_ORDER: { key: SyncChannelKey; label: string }[] = [
@@ -108,6 +114,7 @@ function createInitialChannels(): Record<SyncChannelKey, SyncChannelStatus> {
       lastUpdatedMs: null,
       count: 0,
       hasError: false,
+      transientError: false,
     };
   }
   return map;
@@ -236,6 +243,15 @@ export function useNetworkDiagnostics(params: {
     ok: boolean;
     text: string;
   } | null>(null);
+  const [debouncedPendingCount, setDebouncedPendingCount] = useState<number>(() =>
+    getPendingDebouncedCount(),
+  );
+
+  useEffect(() => {
+    return subscribeDebouncedQueue(() => {
+      setDebouncedPendingCount(getPendingDebouncedCount());
+    });
+  }, []);
 
   const isOnlineRef = useRef<boolean>(isOnline);
   const offlineSinceRef = useRef<number | null>(offlineSinceMs);
@@ -307,6 +323,7 @@ export function useNetworkDiagnostics(params: {
         // Ignore storage errors
       }
       setConnectionInfo(readBrowserConnection());
+      setLastCloudError(null);
       appendEvent(
         'online',
         'برقراری مجدد اینترنت',
@@ -318,12 +335,29 @@ export function useNetworkDiagnostics(params: {
         durationMs,
       );
       if (activeWorkspaceRef.current) {
+        void enableNetwork(db)
+          .catch(() => {})
+          .finally(() => {
+            void flushAllDebouncedWrites();
+          });
+      }
+    };
+
+    const handleResumeSync = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      if (activeWorkspaceRef.current) {
         void enableNetwork(db).catch(() => {});
+        if (getPendingDebouncedCount() > 0) {
+          void flushAllDebouncedWrites();
+        }
       }
     };
 
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
+    window.addEventListener('focus', handleResumeSync);
+    document.addEventListener('visibilitychange', handleResumeSync);
 
     if (typeof navigator !== 'undefined' && navigator.onLine) {
       try {
@@ -345,6 +379,8 @@ export function useNetworkDiagnostics(params: {
     return () => {
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('online', handleOnline);
+      window.removeEventListener('focus', handleResumeSync);
+      document.removeEventListener('visibilitychange', handleResumeSync);
       conn?.removeEventListener?.('change', handleConnChange);
     };
   }, [appendEvent]);
@@ -406,6 +442,7 @@ export function useNetworkDiagnostics(params: {
         prev.hasPendingWrites !== metadata.hasPendingWrites ||
         prev.count !== count ||
         prev.hasError ||
+        prev.transientError ||
         prev.lastUpdatedMs === null;
 
       channelsRef.current[key] = {
@@ -416,6 +453,7 @@ export function useNetworkDiagnostics(params: {
         lastUpdatedMs: now,
         count,
         hasError: false,
+        transientError: false,
       };
 
       if (!metadata.fromCache && !metadata.hasPendingWrites) {
@@ -433,18 +471,33 @@ export function useNetworkDiagnostics(params: {
   const recordChannelError = useCallback(
     (key: SyncChannelKey, error: unknown) => {
       const prev = channelsRef.current[key];
+      const transient = isTransientNetworkError(error);
       const message =
         error instanceof Error ? error.message : String(error || 'خطای نامشخص');
+
       channelsRef.current[key] = {
         key,
         label: prev?.label || key,
-        fromCache: prev?.fromCache ?? true,
+        fromCache: true,
         hasPendingWrites: prev?.hasPendingWrites ?? false,
         lastUpdatedMs: prev?.lastUpdatedMs ?? null,
         count: prev?.count ?? 0,
-        hasError: true,
+        hasError: !transient,
+        transientError: transient,
       };
       scheduleFlush();
+
+      if (transient) {
+        if (!prev?.transientError) {
+          appendEvent(
+            'offline',
+            `قطع موقت ارتباط ابری (${prev?.label || key})`,
+            'تغییرات در حافظه محلی ذخیره می‌شوند و پس از وصل شدن اینترنت/VPN خودکار همگام می‌شوند.',
+          );
+        }
+        return;
+      }
+
       setLastCloudError(message);
       appendEvent(
         'cloud_error',
@@ -460,33 +513,45 @@ export function useNetworkDiagnostics(params: {
     [channelsMap],
   );
 
-  const { pendingChannelsCount, cachedChannelsCount, connectedChannelsCount, errorChannelsCount } =
-    useMemo(() => {
-      let pending = 0;
-      let cached = 0;
-      let connected = 0;
-      let errored = 0;
-      for (const ch of channels) {
-        if (ch.hasError) errored += 1;
-        if (ch.hasPendingWrites) pending += 1;
-        if (ch.lastUpdatedMs !== null) {
-          if (ch.fromCache) cached += 1;
-          else if (!ch.hasError) connected += 1;
-        }
+  const {
+    pendingChannelsCount,
+    cachedChannelsCount,
+    connectedChannelsCount,
+    errorChannelsCount,
+    transientErrorChannelsCount,
+  } = useMemo(() => {
+    let pending = 0;
+    let cached = 0;
+    let connected = 0;
+    let errored = 0;
+    let transientErrored = 0;
+    for (const ch of channels) {
+      if (ch.hasError) errored += 1;
+      if (ch.transientError) transientErrored += 1;
+      if (ch.hasPendingWrites) pending += 1;
+      if (ch.lastUpdatedMs !== null) {
+        if (ch.fromCache) cached += 1;
+        else if (!ch.hasError && !ch.transientError) connected += 1;
       }
-      return {
-        pendingChannelsCount: pending,
-        cachedChannelsCount: cached,
-        connectedChannelsCount: connected,
-        errorChannelsCount: errored,
-      };
-    }, [channels]);
+    }
+    return {
+      pendingChannelsCount: pending,
+      cachedChannelsCount: cached,
+      connectedChannelsCount: connected,
+      errorChannelsCount: errored,
+      transientErrorChannelsCount: transientErrored,
+    };
+  }, [channels]);
 
   const cloudState: CloudSyncState = useMemo(() => {
     if (!authReady || !activeWorkspaceId) return 'disconnected';
     if (!isOnline) return 'offline_cached';
+    if (transientErrorChannelsCount > 0 && connectedChannelsCount === 0) {
+      return 'offline_cached';
+    }
     if (errorChannelsCount > 0 && lastCloudError) return 'error';
-    if (pendingChannelsCount > 0) return 'syncing';
+    if (pendingChannelsCount > 0 || debouncedPendingCount > 0) return 'syncing';
+    if (transientErrorChannelsCount > 0) return 'syncing';
     if (connectedChannelsCount === 0) return 'syncing';
     if (cachedChannelsCount > 0) return 'syncing';
     return 'synced';
@@ -494,9 +559,11 @@ export function useNetworkDiagnostics(params: {
     authReady,
     activeWorkspaceId,
     isOnline,
+    transientErrorChannelsCount,
     errorChannelsCount,
     lastCloudError,
     pendingChannelsCount,
+    debouncedPendingCount,
     connectedChannelsCount,
     cachedChannelsCount,
   ]);
@@ -573,6 +640,7 @@ export function useNetworkDiagnostics(params: {
 
       if (activeWorkspaceRef.current) {
         await enableNetwork(db).catch(() => {});
+        await flushAllDebouncedWrites();
         const syncedInTime = await Promise.race<boolean>([
           waitForPendingWrites(db)
             .then(() => true)

@@ -13,6 +13,7 @@ import {
   Gamepad2,
   Infinity as InfinityIcon,
   Minus,
+  Palette,
   Pause,
   Play,
   Plus,
@@ -25,12 +26,18 @@ import {
 } from 'lucide-react';
 import {
   ALARM_SOUND_OPTIONS,
+  DEFAULT_STATION_COLORS,
   SCHEMA_LIMITS,
+  STATION_ACCENT_SWATCHES,
+  STATION_TITLE_SIZE_OPTIONS,
   SURFACE_THEMES,
   createDefaultCoPlayer,
+  formatCardNumber,
+  getCardShortLabel,
   type AlarmSoundType,
   type ControllerCount,
   type PaymentMethod,
+  type PrepaidMethod,
   type RoundingMode,
   type SessionMode,
   type ShopSettings,
@@ -45,6 +52,16 @@ import {
 import { playEndAlarm } from '../utils/sound';
 import { getContrastTextColor, hexToRgba } from '../utils/theme';
 
+export interface PrepaymentPayload {
+  amount: number;
+  method: PrepaidMethod;
+  cashAmount: number;
+  otherAmount: number;
+  cardId: string;
+  cardLabel: string;
+  posRef: string;
+}
+
 interface ConsoleCardProps {
   station: StationState;
   nowMs: number;
@@ -55,6 +72,7 @@ interface ConsoleCardProps {
     controllers: ControllerCount,
     durationMinutes: number,
     customerName: string,
+    prepayment?: PrepaymentPayload,
   ) => void;
   onUpdateControllers: (
     stationNumber: 1 | 2 | 3 | 4,
@@ -86,6 +104,7 @@ interface ConsoleCardProps {
   onClearStationBuffet?: (stationNumber: 1 | 2 | 3 | 4) => void;
   onOpenBuffetForStation?: (stationNumber: 1 | 2 | 3 | 4) => void;
   onRequestTransfer?: (stationNumber: 1 | 2 | 3 | 4) => void;
+  onChangeStationColor?: (stationNumber: 1 | 2 | 3 | 4, color: string) => void;
   onRequestCheckout: (
     station: StationState,
     method: PaymentMethod | 'debt',
@@ -275,6 +294,7 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
   onClearStationBuffet,
   onOpenBuffetForStation,
   onRequestTransfer,
+  onChangeStationColor,
   onRequestCheckout,
 }) => {
   const [draftMode, setDraftMode] = useState<SessionMode>('timed');
@@ -296,13 +316,39 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
   const [coDraftName, setCoDraftName] = useState<string>('');
   const coSubmitLockRef = useRef(false);
 
+  // Prepayment before starting session state
+  const [prepaidOpen, setPrepaidOpen] = useState<boolean>(false);
+  const [prepaidMethod, setPrepaidMethod] = useState<PrepaidMethod>('none');
+  const [prepaidTotalDraft, setPrepaidTotalDraft] = useState<string>('');
+  const [prepaidCashDraft, setPrepaidCashDraft] = useState<string>('');
+  const [prepaidOtherDraft, setPrepaidOtherDraft] = useState<string>('');
+  const [prepaidCardId, setPrepaidCardId] = useState<string>('');
+  const [prepaidRef, setPrepaidRef] = useState<string>('');
+  const [colorPickerOpen, setColorPickerOpen] = useState<boolean>(false);
+
   const isDark = settings.colorMode !== 'light';
+
+  useEffect(() => {
+    if (!colorPickerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setColorPickerOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [colorPickerOpen]);
 
   const resetIdleDrafts = (controllersOverride?: ControllerCount) => {
     setDraftMode('timed');
     setDraftHours('1');
     setDraftMinutes('00');
     setDraftCustomer('');
+    setPrepaidOpen(false);
+    setPrepaidMethod('none');
+    setPrepaidTotalDraft('');
+    setPrepaidCashDraft('');
+    setPrepaidOtherDraft('');
+    setPrepaidCardId('');
+    setPrepaidRef('');
     if (controllersOverride) {
       setDraftControllers(controllersOverride);
     }
@@ -322,8 +368,17 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
     prevStatusRef.current = station.status;
   }, [station.status, station.controllers]);
 
-  const accent = settings.themeColor || '#10b981';
+  const stationKey = String(station.stationNumber) as '1' | '2' | '3' | '4';
+  const accent =
+    settings.stationColors?.[stationKey] ||
+    DEFAULT_STATION_COLORS[stationKey] ||
+    settings.themeColor ||
+    '#10b981';
   const accentFg = getContrastTextColor(accent);
+  const titleSizeClass =
+    STATION_TITLE_SIZE_OPTIONS.find((opt) => opt.id === settings.stationTitleSize)
+      ?.className || 'text-5xl sm:text-6xl';
+  const bankCards = settings.bankCards || [];
   const surface = SURFACE_THEMES[settings.surfaceTheme] ?? SURFACE_THEMES.slate;
   const cardBg = isDark ? surface.cardBg : surface.lightCardBg;
   const roundingStep = settings.roundingStep || 5000;
@@ -399,6 +454,52 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
     setDraftMinutes(String(mins % 60).padStart(2, '0'));
   };
 
+  const parseMoneyLocal = (val: string) =>
+    Math.max(
+      0,
+      Math.min(
+        SCHEMA_LIMITS.MAX_AMOUNT,
+        Number(toEnglishDigits(val).replace(/[^\d]/g, '')) || 0,
+      ),
+    );
+
+  const isMixedPrepaid =
+    prepaidMethod === 'mixed_cash_pos' || prepaidMethod === 'mixed_cash_card';
+  const needsPrepaidCard =
+    prepaidMethod === 'card_to_card' || prepaidMethod === 'mixed_cash_card';
+  const needsPrepaidRef =
+    prepaidMethod === 'pos' ||
+    prepaidMethod === 'card_to_card' ||
+    prepaidMethod === 'mixed_cash_pos' ||
+    prepaidMethod === 'mixed_cash_card';
+
+  const handleSelectPrepaidMethod = (next: PrepaidMethod) => {
+    setPrepaidMethod(next);
+    if (next === 'none') {
+      setPrepaidTotalDraft('');
+      setPrepaidCashDraft('');
+      setPrepaidOtherDraft('');
+      setPrepaidRef('');
+      return;
+    }
+    const baseTotal =
+      parseMoneyLocal(prepaidTotalDraft) ||
+      (draftMode === 'timed' ? estimatedDraftAmount : activeRate);
+    setPrepaidTotalDraft(baseTotal > 0 ? String(baseTotal) : '');
+    if (next === 'mixed_cash_pos' || next === 'mixed_cash_card') {
+      const half = Math.floor(baseTotal / 2);
+      setPrepaidCashDraft(String(half));
+      setPrepaidOtherDraft(String(baseTotal - half));
+    }
+    if (
+      (next === 'card_to_card' || next === 'mixed_cash_card') &&
+      !prepaidCardId &&
+      bankCards.length > 0
+    ) {
+      setPrepaidCardId(bankCards[0].id);
+    }
+  };
+
   const handleStartClick = () => {
     if (isActive || startSubmitLockRef.current) return;
     startSubmitLockRef.current = true;
@@ -406,12 +507,42 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
     window.setTimeout(() => setStartPulse(false), 360);
     const mins = draftMode === 'open' ? 0 : totalDraftMinutes;
     const customer = draftCustomer.trim().slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX);
+
+    let prepayment: PrepaymentPayload | undefined;
+    if (prepaidMethod !== 'none') {
+      const cashAmt = isMixedPrepaid ? parseMoneyLocal(prepaidCashDraft) : 0;
+      const otherAmt = isMixedPrepaid ? parseMoneyLocal(prepaidOtherDraft) : 0;
+      const totalAmt = isMixedPrepaid
+        ? cashAmt + otherAmt
+        : parseMoneyLocal(prepaidTotalDraft);
+      if (totalAmt > 0) {
+        const chosenCard = needsPrepaidCard
+          ? bankCards.find((c) => c.id === prepaidCardId) || null
+          : null;
+        prepayment = {
+          amount: totalAmt,
+          method: prepaidMethod,
+          cashAmount: prepaidMethod === 'cash' ? totalAmt : cashAmt,
+          otherAmount:
+            prepaidMethod === 'pos' || prepaidMethod === 'card_to_card'
+              ? totalAmt
+              : otherAmt,
+          cardId: chosenCard?.id || '',
+          cardLabel: chosenCard ? getCardShortLabel(chosenCard) : '',
+          posRef: needsPrepaidRef
+            ? toEnglishDigits(prepaidRef).trim().slice(0, SCHEMA_LIMITS.POS_REF_MAX)
+            : '',
+        };
+      }
+    }
+
     onStart(
       station.stationNumber,
       draftMode,
       draftControllers,
       mins,
       customer,
+      prepayment,
     );
     resetIdleDrafts();
   };
@@ -492,8 +623,10 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
   const extraRounds = Math.max(0, Math.floor(Number(station.extraRounds) || 0));
   const extraRoundPrice = Math.max(0, Number(settings.extraRoundPrice) || 0);
   const extraRoundsAmount = extraRounds * extraRoundPrice;
+  const prepaidAmount = Math.max(0, Math.round(Number(station.prepaidAmount) || 0));
   const totalBillAmount =
     metrics.liveAmount + coMetrics.liveAmount + buffetAmount + extraRoundsAmount;
+  const remainingDueAmount = Math.max(0, totalBillAmount - prepaidAmount);
 
   return (
     <motion.section
@@ -507,49 +640,174 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
       style={{
         backgroundColor: cardBg,
         borderColor: cardBorderColor,
+        borderTopColor: accent,
       }}
-      className={`font-card-fa glass-card-surface relative z-[1] min-w-0 w-full max-w-full flex-1 h-full flex flex-col border rounded-2xl overflow-hidden transition-colors duration-300 ${
+      className={`font-card-fa glass-card-surface relative z-[1] min-w-0 w-full max-w-full flex-1 h-full flex flex-col border border-t-[3px] rounded-2xl overflow-hidden transition-colors duration-300 ${
         isAlarm ? 'ring-1 ring-rose-400/60' : ''
       } ${launchBurst ? 'animate-start-aura' : ''}`}
     >
-      {/* Compact visual header banner with Station Number & Status Badge */}
-      <div className="relative h-12 sm:h-14 w-full overflow-hidden border-b border-white/20 dark:border-white/15 shrink-0">
+      {/* Visual header banner with pure large centered Station Number & corner Status Badge */}
+      <div className="relative min-h-[76px] sm:min-h-[86px] w-full overflow-hidden border-b border-white/20 dark:border-white/15 shrink-0 flex items-center justify-center">
         <img
           src="/src/assets/images/console_station_card_1796968355718.jpg"
-          alt={`دستگاه شماره ${station.stationNumber}`}
+          alt={String(station.stationNumber)}
           referrerPolicy="no-referrer"
-          className={`h-full w-full object-cover transition-all duration-500 ease-out group-hover/card:scale-105 ${
-            isDark ? 'opacity-55 group-hover/card:opacity-75' : 'opacity-35 group-hover/card:opacity-45'
+          className={`absolute inset-0 h-full w-full object-cover transition-all duration-500 ease-out group-hover/card:scale-105 ${
+            isDark ? 'opacity-45 group-hover/card:opacity-60' : 'opacity-25 group-hover/card:opacity-35'
           }`}
         />
         <div
           className="absolute inset-0"
           style={{
             background: isDark
-              ? `linear-gradient(to left, rgba(8, 13, 20, 0.8), rgba(15, 23, 36, 0.45), rgba(8, 13, 20, 0.7))`
-              : `linear-gradient(to left, rgba(255, 255, 255, 0.82), rgba(248, 250, 252, 0.5), rgba(241, 245, 249, 0.72))`,
+              ? `radial-gradient(circle at 50% 50%, ${hexToRgba(accent, 0.34)} 0%, rgba(8, 13, 20, 0.78) 68%, rgba(8, 13, 20, 0.9) 100%)`
+              : `radial-gradient(circle at 50% 50%, ${hexToRgba(accent, 0.24)} 0%, rgba(255, 255, 255, 0.8) 70%, rgba(241, 245, 249, 0.92) 100%)`,
           }}
         />
 
-        <div className="absolute inset-0 px-2.5 sm:px-3 flex items-center justify-between gap-2 z-10 min-w-0">
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-white/80 dark:bg-black/55 border border-white/40 dark:border-white/20 backdrop-blur-md text-xs font-bold text-slate-900 dark:text-slate-100 min-w-0 shrink">
-            <Gamepad2 className="w-3.5 h-3.5 shrink-0" style={{ color: accent }} />
-            <span className="truncate">
-              دستگاه{' '}
-              <span className="font-card-digits font-black text-base sm:text-lg leading-none">
-                {station.stationNumber}
-              </span>
-            </span>
-          </div>
-
-          <div
-            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg border text-[11px] font-bold shrink-0 ${statusConfig.badgeClass}`}
+        {onChangeStationColor ? (
+          <button
+            type="button"
+            onClick={() => setColorPickerOpen((prev) => !prev)}
+            title="رنگ‌آمیزی سریع"
+            aria-label={`تغییر رنگ دستگاه ${station.stationNumber}`}
+            aria-expanded={colorPickerOpen}
+            style={{
+              borderColor: hexToRgba(accent, colorPickerOpen ? 0.85 : 0.45),
+              backgroundColor: colorPickerOpen
+                ? hexToRgba(accent, isDark ? 0.3 : 0.22)
+                : isDark
+                  ? 'rgba(8, 13, 20, 0.58)'
+                  : 'rgba(255, 255, 255, 0.78)',
+            }}
+            className="absolute top-2 right-2 z-10 inline-flex items-center justify-center w-7 h-7 rounded-lg border backdrop-blur-sm transition-all duration-150 hover:scale-105 active:scale-95 cursor-pointer"
           >
-            <span className={`w-2 h-2 rounded-full shrink-0 ${statusConfig.dotClass}`} />
-            <span>{statusConfig.label}</span>
-          </div>
+            <Palette className="w-3.5 h-3.5" style={{ color: accent }} />
+          </button>
+        ) : (
+          <span
+            aria-hidden="true"
+            className="absolute top-2 right-2.5 z-10 w-2.5 h-2.5 rounded-full shrink-0 shadow-sm"
+            style={{
+              backgroundColor: accent,
+              boxShadow: `0 0 8px ${hexToRgba(accent, 0.8)}`,
+            }}
+          />
+        )}
+
+        <div
+          className={`absolute top-2 left-2 z-10 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold shrink-0 leading-none ${statusConfig.badgeClass}`}
+        >
+          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusConfig.dotClass}`} />
+          <span>{statusConfig.label}</span>
         </div>
+
+        <h2
+          aria-label={String(station.stationNumber)}
+          style={{
+            color: accent,
+            textShadow: isDark
+              ? `0 2px 14px ${hexToRgba(accent, 0.6)}, 0 1px 2px rgba(0,0,0,0.8)`
+              : `0 2px 10px ${hexToRgba(accent, 0.32)}, 0 1px 0 rgba(255,255,255,0.85)`,
+          }}
+          className={`relative z-10 font-card-digits ${titleSizeClass} font-black leading-none tracking-tight text-center select-none px-12 py-2`}
+        >
+          {station.stationNumber}
+        </h2>
       </div>
+
+      {/* Collapsible quick accent color picker */}
+      <AnimatePresence initial={false}>
+        {onChangeStationColor && colorPickerOpen && (
+          <motion.div
+            key="quick-color-tray"
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: 'auto' }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            className="overflow-hidden border-b border-white/15 shrink-0"
+            style={{
+              backgroundColor: isDark
+                ? 'rgba(8, 13, 20, 0.62)'
+                : 'rgba(241, 245, 249, 0.85)',
+            }}
+          >
+            <div className="px-2.5 py-2 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-800 dark:text-slate-100">
+                  <Palette className="w-3.5 h-3.5 shrink-0" style={{ color: accent }} />
+                  <span>رنگ تأکید سریع</span>
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeStationColor(
+                        station.stationNumber,
+                        DEFAULT_STATION_COLORS[stationKey],
+                      )
+                    }
+                    title="بازنشانی به رنگ پیش‌فرض"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-slate-300/60 dark:border-white/15 text-[10px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5" />
+                    <span>پیش‌فرض</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setColorPickerOpen(false)}
+                    aria-label="بستن انتخاب رنگ"
+                    className="inline-flex items-center justify-center w-5 h-5 rounded-md text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center flex-wrap gap-1.5">
+                {STATION_ACCENT_SWATCHES.map((swatch) => {
+                  const active = accent.toLowerCase() === swatch.color.toLowerCase();
+                  return (
+                    <button
+                      key={swatch.color}
+                      type="button"
+                      title={swatch.label}
+                      aria-label={`رنگ ${swatch.label}`}
+                      onClick={() =>
+                        onChangeStationColor(station.stationNumber, swatch.color)
+                      }
+                      style={{
+                        backgroundColor: swatch.color,
+                        boxShadow: active
+                          ? `0 0 0 2px ${isDark ? '#0b1220' : '#ffffff'}, 0 0 0 4px ${swatch.color}`
+                          : undefined,
+                      }}
+                      className={`w-5 h-5 rounded-full transition-transform cursor-pointer ${
+                        active ? 'scale-110' : 'hover:scale-110 opacity-90 hover:opacity-100'
+                      }`}
+                    />
+                  );
+                })}
+
+                <label
+                  title="انتخاب رنگ دلخواه"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-slate-300/60 dark:border-white/20 bg-white/50 dark:bg-black/35 text-[10px] font-bold text-slate-800 dark:text-slate-200 cursor-pointer hover:bg-white/75 dark:hover:bg-white/10 transition-colors mr-auto"
+                >
+                  <input
+                    type="color"
+                    value={/^#[0-9a-fA-F]{6}$/.test(accent) ? accent : DEFAULT_STATION_COLORS[stationKey]}
+                    onChange={(e) =>
+                      onChangeStationColor(station.stationNumber, e.target.value)
+                    }
+                    className="w-3.5 h-3.5 rounded-sm border-0 bg-transparent p-0 cursor-pointer"
+                  />
+                  <span>دلخواه</span>
+                </label>
+              </div>
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* Compact Main Column Body */}
       <div className="flex-1 min-w-0 flex flex-col justify-between p-2.5 sm:p-3 gap-1.5 sm:gap-2">
@@ -845,6 +1103,174 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                   className="w-full bg-white/50 dark:bg-black/35 border border-white/40 dark:border-white/15 rounded-lg pr-7 pl-2.5 py-1.5 text-[11px] text-slate-900 dark:text-slate-100 placeholder:text-slate-500 dark:placeholder:text-slate-400 focus:outline-none focus:border-emerald-500 dark:focus:border-white/35"
                 />
               </div>
+
+              {/* Prepayment before starting session */}
+              <div
+                className="rounded-lg border px-2 py-1.5 bg-white/35 dark:bg-black/30"
+                style={{
+                  borderColor:
+                    prepaidMethod !== 'none'
+                      ? hexToRgba(accent, 0.7)
+                      : isDark
+                        ? 'rgba(255,255,255,0.14)'
+                        : 'rgba(148,163,184,0.35)',
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextOpen = !prepaidOpen;
+                    setPrepaidOpen(nextOpen);
+                    if (nextOpen && prepaidMethod === 'none') {
+                      handleSelectPrepaidMethod('cash');
+                    }
+                  }}
+                  className="w-full flex items-center justify-between gap-1 text-[10px] font-bold text-slate-800 dark:text-slate-100 cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-1 truncate">
+                    <Wallet className="w-3 h-3 shrink-0" style={{ color: accent }} />
+                    <span className="truncate">تسویه / پیش‌پرداخت قبل شروع</span>
+                  </span>
+                  <span
+                    className="font-card-digits text-[10px] font-extrabold shrink-0"
+                    style={{ color: prepaidMethod !== 'none' ? accent : undefined }}
+                  >
+                    {prepaidMethod !== 'none'
+                      ? `${formatToman(
+                          isMixedPrepaid
+                            ? parseMoneyLocal(prepaidCashDraft) + parseMoneyLocal(prepaidOtherDraft)
+                            : parseMoneyLocal(prepaidTotalDraft),
+                        )} ت`
+                      : prepaidOpen
+                        ? 'بستن'
+                        : 'اختیاری'}
+                  </span>
+                </button>
+
+                {prepaidOpen ? (
+                  <div className="mt-1.5 pt-1.5 border-t border-white/25 dark:border-white/10 space-y-1.5">
+                    <div className="grid grid-cols-3 gap-1">
+                      {(
+                        [
+                          { id: 'none', label: 'ندارد' },
+                          { id: 'cash', label: 'نقدی' },
+                          { id: 'pos', label: 'پوز کارت' },
+                          { id: 'card_to_card', label: 'کارت‌به‌کارت' },
+                          { id: 'mixed_cash_pos', label: 'نصف نقد+پوز' },
+                          { id: 'mixed_cash_card', label: 'نصف نقد+کارت' },
+                        ] as { id: PrepaidMethod; label: string }[]
+                      ).map((opt) => {
+                        const active = prepaidMethod === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => handleSelectPrepaidMethod(opt.id)}
+                            style={
+                              active
+                                ? { backgroundColor: accent, color: accentFg }
+                                : undefined
+                            }
+                            className={`py-1 px-1 rounded text-[9px] font-bold border transition-colors cursor-pointer truncate ${
+                              active
+                                ? 'border-transparent shadow-sm'
+                                : 'bg-white/45 dark:bg-black/35 border-white/30 dark:border-white/10 text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {prepaidMethod !== 'none' ? (
+                      isMixedPrepaid ? (
+                        <div className="grid grid-cols-2 gap-1">
+                          <label className="block">
+                            <span className="block text-[9px] text-slate-600 dark:text-slate-400 mb-0.5">
+                              نقدی (ت)
+                            </span>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              dir="ltr"
+                              value={prepaidCashDraft}
+                              onChange={(e) =>
+                                setPrepaidCashDraft(
+                                  toEnglishDigits(e.target.value).replace(/[^\d]/g, ''),
+                                )
+                              }
+                              className="w-full bg-white/70 dark:bg-black/45 border border-white/40 dark:border-white/15 rounded px-1.5 py-1 text-[10px] font-card-digits font-bold text-slate-900 dark:text-white focus:outline-none"
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="block text-[9px] text-slate-600 dark:text-slate-400 mb-0.5">
+                              {prepaidMethod === 'mixed_cash_pos' ? 'پوز (ت)' : 'کارت (ت)'}
+                            </span>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              dir="ltr"
+                              value={prepaidOtherDraft}
+                              onChange={(e) =>
+                                setPrepaidOtherDraft(
+                                  toEnglishDigits(e.target.value).replace(/[^\d]/g, ''),
+                                )
+                              }
+                              className="w-full bg-white/70 dark:bg-black/45 border border-white/40 dark:border-white/15 rounded px-1.5 py-1 text-[10px] font-card-digits font-bold text-slate-900 dark:text-white focus:outline-none"
+                            />
+                          </label>
+                        </div>
+                      ) : (
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          dir="ltr"
+                          placeholder="مبلغ پیش‌پرداخت (تومان)"
+                          value={prepaidTotalDraft}
+                          onChange={(e) =>
+                            setPrepaidTotalDraft(
+                              toEnglishDigits(e.target.value).replace(/[^\d]/g, ''),
+                            )
+                          }
+                          className="w-full bg-white/70 dark:bg-black/45 border border-white/40 dark:border-white/15 rounded px-2 py-1 text-[10px] font-card-digits font-bold text-slate-900 dark:text-white focus:outline-none"
+                        />
+                      )
+                    ) : null}
+
+                    {needsPrepaidCard && bankCards.length > 0 ? (
+                      <select
+                        aria-label="کارت بانکی مقصد پیش‌پرداخت"
+                        value={prepaidCardId}
+                        onChange={(e) => setPrepaidCardId(e.target.value)}
+                        className="w-full bg-white/75 dark:bg-black/50 border border-white/40 dark:border-white/15 rounded px-1.5 py-1 text-[10px] font-semibold text-slate-900 dark:text-white focus:outline-none"
+                      >
+                        {bankCards.map((c) => (
+                          <option
+                            key={c.id}
+                            value={c.id}
+                            className="bg-white dark:bg-[#0f1724] text-slate-900 dark:text-white"
+                          >
+                            {getCardShortLabel(c)}
+                            {c.cardNumber ? ` — ${formatCardNumber(c.cardNumber)}` : ''}
+                          </option>
+                        ))}
+                      </select>
+                    ) : null}
+
+                    {needsPrepaidRef ? (
+                      <input
+                        type="text"
+                        maxLength={SCHEMA_LIMITS.POS_REF_MAX}
+                        placeholder="شماره پیگیری / ۴ رقم کارت (اختیاری)"
+                        value={prepaidRef}
+                        onChange={(e) => setPrepaidRef(toEnglishDigits(e.target.value))}
+                        className="w-full bg-white/65 dark:bg-black/40 border border-white/35 dark:border-white/15 rounded px-2 py-1 text-[10px] font-card-digits text-slate-900 dark:text-white placeholder:text-slate-500 focus:outline-none"
+                      />
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
             </div>
 
             {/* Primary Solid Start Order Button (strictly locked when active) */}
@@ -854,9 +1280,11 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                 disabled={isActive}
                 onClick={handleStartClick}
                 style={{
-                  backgroundImage: 'linear-gradient(135deg, #059669 0%, #10b981 48%, #06b6d4 100%)',
+                  backgroundImage: `linear-gradient(135deg, ${accent} 0%, ${hexToRgba(accent, 0.85)} 100%)`,
+                  color: accentFg,
+                  boxShadow: `0 8px 20px ${hexToRgba(accent, 0.34)}`,
                 }}
-                className={`w-full min-h-[42px] inline-flex items-center justify-center gap-2 py-2 px-4 rounded-xl text-sm font-extrabold text-white tracking-tight shadow-[0_8px_20px_rgba(16,185,129,0.38)] border border-emerald-300/60 hover:brightness-110 active:scale-[0.97] transition-all duration-150 whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                className={`w-full min-h-[42px] inline-flex items-center justify-center gap-2 py-2 px-4 rounded-xl text-sm font-extrabold tracking-tight border border-white/25 hover:brightness-110 active:scale-[0.97] transition-all duration-150 whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                   startPulse ? 'animate-start-click' : ''
                 }`}
               >
@@ -1107,6 +1535,24 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                           <X className="w-3 h-3" />
                         </button>
                       ) : null}
+                    </div>
+                  ) : null}
+
+                  {prepaidAmount > 0 ? (
+                    <div
+                      className="rounded-md border px-2 py-1 text-[10px] flex items-center justify-between gap-1.5 font-bold"
+                      style={{
+                        backgroundColor: hexToRgba(accent, isDark ? 0.14 : 0.1),
+                        borderColor: hexToRgba(accent, 0.45),
+                        color: isDark ? '#ffffff' : '#0f172a',
+                      }}
+                    >
+                      <span className="truncate font-card-digits">
+                        پیش‌پرداخت: -{formatToman(prepaidAmount)} ت
+                      </span>
+                      <span className="font-card-digits shrink-0">
+                        مانده: {formatToman(remainingDueAmount)} ت
+                      </span>
                     </div>
                   ) : null}
 
@@ -1584,7 +2030,7 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                   className="min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-slate-100/85 dark:bg-white/5 hover:bg-white dark:hover:bg-white/10 border border-slate-300/75 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-300 active:scale-[0.98] transition-all whitespace-nowrap cursor-pointer"
                 >
                   <UserPlus className="w-3 h-3 shrink-0" />
-                  <span className="truncate">بدهکاران</span>
+                  <span className="truncate">بدهکار (حساب دفتری)</span>
                 </button>
 
                 {onOpenBuffetForStation ? (
