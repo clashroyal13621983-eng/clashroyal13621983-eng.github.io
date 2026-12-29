@@ -183,6 +183,15 @@
           "type": "array",
           "description": "Up to 10 configured bank cards for card-to-card payments and per-card revenue breakdown."
         },
+        "debtorSyncEnabled": {
+          "type": "boolean",
+          "description": "Whether automatic webhook sync with the external debtor software is enabled."
+        },
+        "debtorWebhookUrl": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "HTTPS or local network webhook URL for debtor sync."
+        },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
@@ -291,6 +300,10 @@
           "type": "string",
           "enum": ["none", "up", "down"],
           "maxLength": 8
+        },
+        "manualAdjustment": {
+          "type": "number",
+          "description": "Signed manual rounding or adjustment amount in Toman applied to the station bill."
         },
         "buffetAmount": {
           "type": "number",
@@ -856,6 +869,18 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "price", "updatedAt"]
+    },
+    "DailyRevenueOverride": {
+      "title": "DailyRevenueOverride",
+      "description": "Manual per-device daily revenue and profit overrides keyed by Jalali date (YYYY-MM-DD).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "jalaliDate": { "type": "string", "maxLength": 20 },
+        "dataJson": { "type": "string", "maxLength": 16000 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "jalaliDate", "dataJson", "updatedAt"]
     }
   },
   "firestore": {
@@ -936,6 +961,12 @@
         "$ref": "#/entities/BuffetPriceOverride"
       },
       "description": "Custom buffet and cafe menu item price overrides synced in real time across devices."
+    },
+    "/workspaces/{userId}/dailyRevenue/{dateKey}": {
+      "schema": {
+        "$ref": "#/entities/DailyRevenueOverride"
+      },
+      "description": "Daily per-device revenue reconciliation overrides and manual profit entries synced across devices."
     }
   }
 }

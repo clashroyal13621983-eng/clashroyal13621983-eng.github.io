@@ -81,6 +81,8 @@ import {
   type CreditEntryType,
   type CreditLedgerEntry,
   type CustomerRecord,
+  type DailyRevenueOverrideEntry,
+  type DailyRevenueOverridesMap,
   type DebtorRecord,
   type ExpenseCategory,
   type ExpenseRecord,
@@ -133,6 +135,7 @@ import {
   sanitizeColorHex,
   sanitizeCreditLedger,
   sanitizeCustomers,
+  sanitizeDailyRevenueOverrides,
   sanitizeDebtors,
   sanitizeExpenses,
   sanitizeSettings,
@@ -142,12 +145,15 @@ import {
   sanitizeTournaments,
   sanitizeTransactions,
   sanitizeWaitlist,
+  sanitizeWebhookUrl,
   type LastBackupRecord,
   type PersistedAppData,
 } from './utils/localPersistence';
+import { dispatchDebtorSyncEvent } from './utils/debtorSync';
 import {
   announceFiveMinutesLeft,
   announceTimeEnded,
+  cancelPendingVoiceRepeats,
   isAudioAndSpeechUnlocked,
   playActionChime,
   playEndAlarm,
@@ -264,6 +270,8 @@ function serializeCoPlayerPayload(cp?: CoPlayerState) {
     pausedAtMs: clean.pausedAtMs,
     accumulatedPausedMs: clean.accumulatedPausedMs,
     customerName: clean.customerName.slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+    alert5Sent: Boolean(clean.alert5Sent),
+    alertEndSent: Boolean(clean.alertEndSent),
   };
 }
 
@@ -290,6 +298,13 @@ function buildFirestoreStationDocPayload(ownerId: string, nextStation: StationSt
     roundingMode: isValidRoundingMode(nextStation.roundingMode)
       ? nextStation.roundingMode
       : 'none',
+    manualAdjustment: Math.max(
+      -SCHEMA_LIMITS.MAX_AMOUNT,
+      Math.min(
+        SCHEMA_LIMITS.MAX_AMOUNT,
+        Math.round(Number(nextStation.manualAdjustment) || 0),
+      ),
+    ),
     buffetAmount: Math.max(
       0,
       Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Number(nextStation.buffetAmount) || 0),
@@ -322,6 +337,8 @@ function buildFirestoreStationDocPayload(ownerId: string, nextStation: StationSt
     ),
     prepaidCardId: String(nextStation.prepaidCardId || '').slice(0, 64),
     prepaidRef: String(nextStation.prepaidRef || '').slice(0, SCHEMA_LIMITS.POS_REF_MAX),
+    alert5Sent: Boolean(nextStation.alert5Sent),
+    alertEndSent: Boolean(nextStation.alertEndSent),
     updatedAt: serverTimestamp(),
   };
 }
@@ -395,6 +412,10 @@ function buildFirestoreSettingsPayload(ownerId: string, src: ShopSettings) {
     posEndpoint: String(src.posEndpoint ?? '').slice(0, SCHEMA_LIMITS.POS_ENDPOINT_MAX),
     soundEnabled: Boolean(src.soundEnabled),
     voiceAlertsEnabled: Boolean(src.voiceAlertsEnabled ?? true),
+    voiceGender: src.voiceGender === 'female' ? 'female' : 'male',
+    voiceName:
+      typeof src.voiceName === 'string' ? src.voiceName.trim().slice(0, 160) : '',
+    voiceRepeatMode: src.voiceRepeatMode === 'alarm' ? 'alarm' : 'once',
     themeColor: sanitizeColorHex(src.themeColor, DEFAULT_SHOP_SETTINGS.themeColor),
     surfaceTheme,
     backgroundId: normalizeBackgroundId(src.backgroundId),
@@ -440,6 +461,8 @@ function buildFirestoreSettingsPayload(ownerId: string, src: ShopSettings) {
       ? src.stationTitleSize
       : DEFAULT_SHOP_SETTINGS.stationTitleSize || 'lg',
     bankCards: sanitizeBankCards(src.bankCards),
+    debtorSyncEnabled: Boolean(src.debtorSyncEnabled ?? false),
+    debtorWebhookUrl: sanitizeWebhookUrl(src.debtorWebhookUrl),
     updatedAt: serverTimestamp(),
   };
 }
@@ -524,6 +547,16 @@ export default function App() {
   const [creditLedger, setCreditLedger] = useState<CreditLedgerEntry[]>(() =>
     sanitizeCreditLedger(readLocalJson(LOCAL_KEYS.CREDIT_LEDGER, [])),
   );
+  const [dailyRevenueOverrides, setDailyRevenueOverrides] =
+    useState<DailyRevenueOverridesMap>(() =>
+      sanitizeDailyRevenueOverrides(
+        readLocalJson(LOCAL_KEYS.DAILY_REVENUE_OVERRIDES, {}),
+      ),
+    );
+  const dailyRevenueOverridesRef = useRef<DailyRevenueOverridesMap>(
+    dailyRevenueOverrides,
+  );
+  dailyRevenueOverridesRef.current = dailyRevenueOverrides;
   const [idbReady, setIdbReady] = useState<boolean>(false);
   const [selectedBuffetStation, setSelectedBuffetStation] = useState<
     1 | 2 | 3 | 4
@@ -1196,6 +1229,10 @@ export default function App() {
             posEndpoint: String(d.posEndpoint ?? ''),
             soundEnabled: Boolean(d.soundEnabled ?? true),
             voiceAlertsEnabled: Boolean(d.voiceAlertsEnabled ?? true),
+            voiceGender: d.voiceGender === 'female' ? 'female' : 'male',
+            voiceName:
+              typeof d.voiceName === 'string' ? d.voiceName.trim().slice(0, 160) : '',
+            voiceRepeatMode: d.voiceRepeatMode === 'alarm' ? 'alarm' : 'once',
             themeColor: String(d.themeColor || DEFAULT_SHOP_SETTINGS.themeColor),
             surfaceTheme: (d.surfaceTheme || DEFAULT_SHOP_SETTINGS.surfaceTheme) as SurfaceThemeId,
             backgroundId: normalizeBackgroundId(d.backgroundId),
@@ -1244,6 +1281,8 @@ export default function App() {
               ? d.stationTitleSize
               : DEFAULT_SHOP_SETTINGS.stationTitleSize || 'lg',
             bankCards: sanitizeBankCards(d.bankCards),
+            debtorSyncEnabled: Boolean(d.debtorSyncEnabled ?? false),
+            debtorWebhookUrl: sanitizeWebhookUrl(d.debtorWebhookUrl),
           };
           if (hasPendingDebouncedWrite('settings')) {
             return;
@@ -1299,6 +1338,13 @@ export default function App() {
               roundingMode: isValidRoundingMode(d.roundingMode)
                 ? d.roundingMode
                 : 'none',
+              manualAdjustment: Math.max(
+                -SCHEMA_LIMITS.MAX_AMOUNT,
+                Math.min(
+                  SCHEMA_LIMITS.MAX_AMOUNT,
+                  Math.round(Number(d.manualAdjustment) || 0),
+                ),
+              ),
               buffetAmount: Math.max(0, Number(d.buffetAmount) || 0),
               buffetSummary: String(d.buffetSummary || ''),
               extraRounds: Math.max(0, Math.min(999, Math.floor(Number(d.extraRounds) || 0))),
@@ -1316,6 +1362,8 @@ export default function App() {
               ),
               prepaidCardId: String(d.prepaidCardId || '').slice(0, 64),
               prepaidRef: String(d.prepaidRef || '').slice(0, SCHEMA_LIMITS.POS_REF_MAX),
+              alert5Sent: Boolean(d.alert5Sent),
+              alertEndSent: Boolean(d.alertEndSent),
             };
           }
         });
@@ -1722,6 +1770,51 @@ export default function App() {
       },
     );
 
+    const dailyRevenuePath = `workspaces/${activeWorkspaceId}/dailyRevenue`;
+    const unsubDailyRevenue = onSnapshot(
+      query(
+        collection(db, 'workspaces', activeWorkspaceId, 'dailyRevenue'),
+        where('ownerId', '==', activeWorkspaceId),
+        limit(120),
+      ),
+      { includeMetadataChanges: true },
+      (snap) => {
+        const merged: DailyRevenueOverridesMap = {};
+        snap.docs.forEach((docSnap) => {
+          const data = docSnap.data();
+          const dateKey = String(data?.jalaliDate || docSnap.id.replace(/-/g, '/'));
+          if (typeof data?.dataJson === 'string') {
+            try {
+              const parsed = JSON.parse(data.dataJson);
+              merged[dateKey] = parsed as DailyRevenueOverrideEntry;
+            } catch {
+              // ignore malformed doc
+            }
+          }
+        });
+        const sanitized = sanitizeDailyRevenueOverrides(merged);
+        for (const [dateKey, localEntry] of Object.entries(dailyRevenueOverridesRef.current)) {
+          if (hasPendingDebouncedWrite(`dailyRevenue:${dateKey.replace(/\//g, '-')}`)) {
+            sanitized[dateKey] = localEntry;
+          }
+        }
+        dailyRevenueOverridesRef.current = sanitized;
+        setDailyRevenueOverrides(sanitized);
+        safeSetLocalStorage(
+          LOCAL_KEYS.DAILY_REVENUE_OVERRIDES,
+          JSON.stringify(sanitized),
+        );
+      },
+      (err) => {
+        if (isTransientNetworkError(err)) return;
+        try {
+          handleFirestoreError(err, OperationType.LIST, dailyRevenuePath);
+        } catch {
+          // already logged
+        }
+      },
+    );
+
     return () => {
       unsubSettings();
       unsubStations();
@@ -1736,6 +1829,7 @@ export default function App() {
       unsubTournaments();
       unsubCreditLedger();
       unsubBuffetPrices();
+      unsubDailyRevenue();
     };
   }, [authReady, activeWorkspaceId, localDeviceId, recordChannelSnapshot, recordChannelError]);
 
@@ -1790,11 +1884,17 @@ export default function App() {
 
   // End-of-time alarm, 5-minute red warning beep, and automatic checkout popup monitor
   useEffect(() => {
+    const voicePrefs = {
+      gender: settings.voiceGender === 'female' ? 'female' as const : 'male' as const,
+      voiceName: settings.voiceName || '',
+      repeatMode: settings.voiceRepeatMode === 'alarm' ? 'alarm' as const : 'once' as const,
+    };
+
     stations.forEach((st) => {
       let nextSt: StationState = st;
       let changed = false;
 
-      // 1) Player 1 warning (< 5 min) & expiration
+      // 1) Player 1 warning (<= 5 min) & expiration
       if (
         st.status === 'running' &&
         st.mode === 'timed' &&
@@ -1809,12 +1909,16 @@ export default function App() {
             if (settings.soundEnabled) playWarningBeep();
           }
           const voiceWarnKey = `voice:warn5:p1:${st.startTimeMs}:${st.targetEndTimeMs}`;
-          if (!voiceAnnouncedRef.current[voiceWarnKey]) {
+          if (!nextSt.alert5Sent && !voiceAnnouncedRef.current[voiceWarnKey]) {
             if (settings.voiceAlertsEnabled === false) {
               markVoiceAnnounced(voiceWarnKey);
+              nextSt = { ...nextSt, alert5Sent: true };
+              changed = true;
             } else if (isAudioAndSpeechUnlocked()) {
               markVoiceAnnounced(voiceWarnKey);
-              announceFiveMinutesLeft(st.stationNumber, false);
+              nextSt = { ...nextSt, alert5Sent: true };
+              changed = true;
+              announceFiveMinutesLeft(st.stationNumber, false, voicePrefs);
             }
           }
         } else if (remMs <= 0) {
@@ -1822,12 +1926,14 @@ export default function App() {
             playEndAlarm(st.alarmSound);
           }
           const voiceEndKey = `voice:end:p1:${st.startTimeMs}:${st.targetEndTimeMs}`;
-          if (!voiceAnnouncedRef.current[voiceEndKey]) {
+          if (!nextSt.alertEndSent && !voiceAnnouncedRef.current[voiceEndKey]) {
             if (settings.voiceAlertsEnabled === false) {
               markVoiceAnnounced(voiceEndKey);
+              nextSt = { ...nextSt, alertEndSent: true };
             } else if (isAudioAndSpeechUnlocked()) {
               markVoiceAnnounced(voiceEndKey);
-              announceTimeEnded(st.stationNumber, false);
+              nextSt = { ...nextSt, alertEndSent: true };
+              announceTimeEnded(st.stationNumber, false, voicePrefs);
             }
           }
           lastAlarmPingRef.current[st.stationNumber] = nowMs;
@@ -1857,8 +1963,8 @@ export default function App() {
         }
       }
 
-      // 2) Co-Player / Second Player warning (< 5 min) & expiration
-      const cp = st.coPlayer || createDefaultCoPlayer();
+      // 2) Co-Player / Second Player warning (<= 5 min) & expiration
+      const cp = nextSt.coPlayer || createDefaultCoPlayer();
       if (
         cp.status === 'running' &&
         cp.mode === 'timed' &&
@@ -1873,12 +1979,22 @@ export default function App() {
             if (settings.soundEnabled) playWarningBeep();
           }
           const coVoiceWarnKey = `voice:warn5:p2:${cp.startTimeMs}:${cp.targetEndTimeMs}`;
-          if (!voiceAnnouncedRef.current[coVoiceWarnKey]) {
+          if (!cp.alert5Sent && !voiceAnnouncedRef.current[coVoiceWarnKey]) {
             if (settings.voiceAlertsEnabled === false) {
               markVoiceAnnounced(coVoiceWarnKey);
+              nextSt = {
+                ...nextSt,
+                coPlayer: { ...cp, alert5Sent: true },
+              };
+              changed = true;
             } else if (isAudioAndSpeechUnlocked()) {
               markVoiceAnnounced(coVoiceWarnKey);
-              announceFiveMinutesLeft(st.stationNumber, true);
+              nextSt = {
+                ...nextSt,
+                coPlayer: { ...cp, alert5Sent: true },
+              };
+              changed = true;
+              announceFiveMinutesLeft(st.stationNumber, true, voicePrefs);
             }
           }
         } else if (coRemMs <= 0) {
@@ -1886,18 +2002,21 @@ export default function App() {
             playEndAlarm(st.alarmSound);
           }
           const coVoiceEndKey = `voice:end:p2:${cp.startTimeMs}:${cp.targetEndTimeMs}`;
-          if (!voiceAnnouncedRef.current[coVoiceEndKey]) {
+          let nextCpAlertEnd = Boolean(cp.alertEndSent);
+          if (!cp.alertEndSent && !voiceAnnouncedRef.current[coVoiceEndKey]) {
             if (settings.voiceAlertsEnabled === false) {
               markVoiceAnnounced(coVoiceEndKey);
+              nextCpAlertEnd = true;
             } else if (isAudioAndSpeechUnlocked()) {
               markVoiceAnnounced(coVoiceEndKey);
-              announceTimeEnded(st.stationNumber, true);
+              nextCpAlertEnd = true;
+              announceTimeEnded(st.stationNumber, true, voicePrefs);
             }
           }
           lastAlarmPingRef.current[100 + st.stationNumber] = nowMs;
           nextSt = {
             ...nextSt,
-            coPlayer: { ...cp, status: 'alarm' },
+            coPlayer: { ...cp, status: 'alarm', alertEndSent: nextCpAlertEnd },
           };
           changed = true;
         }
@@ -2056,6 +2175,7 @@ export default function App() {
           alarmSound: st.alarmSound,
           customerName: '',
           roundingMode: 'none',
+          manualAdjustment: 0,
           buffetAmount: 0,
           buffetSummary: '',
           extraRounds: 0,
@@ -2130,6 +2250,7 @@ export default function App() {
           alarmSound: source.alarmSound,
           customerName: '',
           roundingMode: 'none',
+          manualAdjustment: 0,
           buffetAmount: 0,
           buffetSummary: '',
           extraRounds: 0,
@@ -2297,6 +2418,8 @@ export default function App() {
         prepaidCashAmount: prepayCash,
         prepaidCardId: prepayCardId,
         prepaidRef: prepayRef,
+        alert5Sent: false,
+        alertEndSent: false,
       },
       { immediate: true },
     );
@@ -2444,6 +2567,29 @@ export default function App() {
     });
   };
 
+  const handleChangeManualAdjustment = async (
+    stationNumber: 1 | 2 | 3 | 4,
+    manualAdjustment: number,
+  ) => {
+    const st = stationsRef.current.find((s) => s.stationNumber === stationNumber);
+    if (!st) return;
+    const clamped = Math.max(
+      -SCHEMA_LIMITS.MAX_AMOUNT,
+      Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(manualAdjustment) || 0)),
+    );
+    if ((st.manualAdjustment || 0) === clamped) return;
+    await persistStation({ ...st, manualAdjustment: clamped });
+    void recordActivityAlert({
+      stationNumber,
+      category: 'rounding',
+      actionTitle:
+        clamped === 0
+          ? 'حذف تغییر دستی مبلغ'
+          : `تغییر دستی مبلغ (${clamped > 0 ? '+' : '−'}${formatToman(Math.abs(clamped))} ت)`,
+      details: `مبلغ تعدیل دستی دستگاه ${stationNumber} روی ${clamped > 0 ? '+' : ''}${formatToman(clamped)} تومان تنظیم شد`,
+    });
+  };
+
   const handleTogglePause = async (stationNumber: 1 | 2 | 3 | 4) => {
     const st = stations.find((s) => s.stationNumber === stationNumber);
     if (!st || st.status === 'idle') return;
@@ -2491,14 +2637,18 @@ export default function App() {
     const referenceNow =
       st.isPaused && st.pausedAtMs > 0 ? st.pausedAtMs : Date.now();
     const baseEnd = Math.max(referenceNow, st.targetEndTimeMs);
+    const nextEndMs = baseEnd + addMinutes * 60 * 1000;
+    const nextRemMs = nextEndMs - referenceNow;
     await persistStation({
       ...st,
       status: 'running',
-      targetEndTimeMs: baseEnd + addMinutes * 60 * 1000,
+      targetEndTimeMs: nextEndMs,
       durationMinutes: Math.min(
         SCHEMA_LIMITS.MAX_DURATION_MIN,
         st.durationMinutes + addMinutes,
       ),
+      alert5Sent: nextRemMs > 300_000 ? false : st.alert5Sent,
+      alertEndSent: nextRemMs > 0 ? false : st.alertEndSent,
     });
     void recordActivityAlert({
       stationNumber,
@@ -2530,6 +2680,7 @@ export default function App() {
   const handleSilenceAlarm = async (stationNumber: 1 | 2 | 3 | 4) => {
     const st = stations.find((s) => s.stationNumber === stationNumber);
     if (!st) return;
+    cancelPendingVoiceRepeats();
     await persistStation({ ...st, status: 'running' });
     void recordActivityAlert({
       stationNumber,
@@ -2542,6 +2693,7 @@ export default function App() {
   const handleCancelSession = async (stationNumber: 1 | 2 | 3 | 4) => {
     const st = stations.find((s) => s.stationNumber === stationNumber);
     if (!st) return;
+    cancelPendingVoiceRepeats();
     await resetStationToIdle(stationNumber);
     void recordActivityAlert({
       stationNumber,
@@ -2580,6 +2732,8 @@ export default function App() {
         pausedAtMs: 0,
         accumulatedPausedMs: 0,
         customerName: customerName.trim().slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+        alert5Sent: false,
+        alertEndSent: false,
       },
     });
 
@@ -2635,16 +2789,20 @@ export default function App() {
     const cp = st.coPlayer;
     const referenceNow = cp.isPaused && cp.pausedAtMs > 0 ? cp.pausedAtMs : Date.now();
     const baseEnd = Math.max(referenceNow, cp.targetEndTimeMs);
+    const nextEndMs = baseEnd + addMinutes * 60 * 1000;
+    const nextRemMs = nextEndMs - referenceNow;
     await persistStation({
       ...st,
       coPlayer: {
         ...cp,
         status: 'running',
-        targetEndTimeMs: baseEnd + addMinutes * 60 * 1000,
+        targetEndTimeMs: nextEndMs,
         durationMinutes: Math.min(
           SCHEMA_LIMITS.MAX_DURATION_MIN,
           cp.durationMinutes + addMinutes,
         ),
+        alert5Sent: nextRemMs > 300_000 ? false : cp.alert5Sent,
+        alertEndSent: nextRemMs > 0 ? false : cp.alertEndSent,
       },
     });
     void recordActivityAlert({
@@ -2658,6 +2816,7 @@ export default function App() {
   const handleSilenceCoPlayerAlarm = async (stationNumber: 1 | 2 | 3 | 4) => {
     const st = stations.find((s) => s.stationNumber === stationNumber);
     if (!st || st.coPlayer.status !== 'alarm') return;
+    cancelPendingVoiceRepeats();
     await persistStation({
       ...st,
       coPlayer: { ...st.coPlayer, status: 'running' },
@@ -2963,6 +3122,7 @@ export default function App() {
       alarmSound: currentSt.alarmSound,
       customerName: '',
       roundingMode: 'none',
+      manualAdjustment: 0,
       buffetAmount: 0,
       buffetSummary: '',
       extraRounds: 0,
@@ -2973,6 +3133,18 @@ export default function App() {
       prepaidCardId: '',
       prepaidRef: '',
     };
+
+    const hasCashLeg = legs.some((l) => l.method === 'cash');
+    const hasPosLeg = legs.some((l) => l.method === 'pos');
+    const hasCardLeg = legs.some((l) => l.method === 'card_to_card');
+    const comboLabel =
+      hasPosLeg && debtAmt > 0 && !hasCashLeg && !hasCardLeg
+        ? 'ترکیبی: پوز + بدهکار'
+        : hasCardLeg && hasPosLeg && !hasCashLeg
+          ? 'ترکیبی: کارت به کارت + پوز کارت'
+          : hasCashLeg && hasPosLeg && !hasCardLeg
+            ? 'ترکیبی: نقدی + پوز کارت'
+            : 'پرداخت ترکیبی';
 
     const baseNote = params.note.trim();
     const newTxRecords: TransactionRecord[] = legs.map((leg, idx) => ({
@@ -2990,7 +3162,7 @@ export default function App() {
       jalaliDate: stamp.jalaliDate,
       jalaliMonth: stamp.jalaliMonth,
       jalaliTime: stamp.jalaliTime,
-      note: (baseNote ? `ترکیبی | ${baseNote}` : 'پرداخت ترکیبی').slice(
+      note: (baseNote ? `${comboLabel} | ${baseNote}` : comboLabel).slice(
         0,
         SCHEMA_LIMITS.TX_NOTE_MAX,
       ),
@@ -3133,6 +3305,13 @@ export default function App() {
       });
     }
 
+    if (newDebtorRecord) {
+      void dispatchDebtorSyncEvent(settingsRef.current, 'debtor.created', {
+        debtor: newDebtorRecord,
+        meta: { note: comboLabel },
+      });
+    }
+
     if (settings.soundEnabled) playActionChime('checkout');
     const summaryParts = [
       ...legs.map((l) => `${getPaymentMethodLabel(l.method)}: ${formatToman(l.amount)}`),
@@ -3211,6 +3390,10 @@ export default function App() {
       });
     }
 
+    void dispatchDebtorSyncEvent(settingsRef.current, 'debtor.created', {
+      debtor: nextRecord,
+    });
+
     if (!silentAlert) {
       void recordActivityAlert({
         stationNumber: params.stationNumber,
@@ -3279,6 +3462,13 @@ export default function App() {
         } catch {
           // Already logged by handleFirestoreError
         }
+      });
+    }
+
+    const updatedDebtor = nextDebtors.find((d) => d.id === debtorId);
+    if (updatedDebtor) {
+      void dispatchDebtorSyncEvent(settingsRef.current, 'debtor.updated', {
+        debtor: updatedDebtor,
       });
     }
 
@@ -3426,6 +3616,14 @@ export default function App() {
         : {}),
     });
 
+    const settledDebtor = nextDebtors.find((d) => d.id === debtor.id);
+    if (settledDebtor) {
+      void dispatchDebtorSyncEvent(settingsRef.current, 'debtor.settled', {
+        debtor: settledDebtor,
+        meta: { paidAmount, paymentMethod: method },
+      });
+    }
+
     void recordActivityAlert({
       stationNumber: debtor.stationNumber,
       category: 'debtor',
@@ -3452,6 +3650,11 @@ export default function App() {
         },
       );
     }
+    if (target) {
+      void dispatchDebtorSyncEvent(settingsRef.current, 'debtor.deleted', {
+        debtor: target,
+      });
+    }
     void recordActivityAlert({
       stationNumber: target?.stationNumber ?? 0,
       category: 'debtor',
@@ -3460,6 +3663,98 @@ export default function App() {
         ? `پرونده بدهی «${target.firstName} ${target.lastName}» (${formatToman(target.amount)} تومان) حذف شد`
         : 'یک پرونده بدهی حذف شد',
     });
+  };
+
+  const handleImportDebtors = async (imported: DebtorRecord[]) => {
+    if (!imported.length) return;
+    const byId = new Map<string, DebtorRecord>();
+    for (const d of debtorsRef.current) byId.set(d.id, d);
+    for (const d of imported) byId.set(d.id, d);
+    const merged = Array.from(byId.values());
+    debtorsRef.current = merged;
+    setDebtors(merged);
+    persistDualJson(LOCAL_KEYS.DEBTORS, merged);
+
+    if (activeWorkspaceId) {
+      const batch = writeBatch(db);
+      for (const d of imported.slice(0, 200)) {
+        batch.set(doc(db, 'workspaces', activeWorkspaceId, 'debtors', d.id), {
+          ownerId: activeWorkspaceId,
+          firstName: d.firstName.slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
+          lastName: d.lastName.slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
+          phone: d.phone.slice(0, SCHEMA_LIMITS.PHONE_MAX),
+          amount: d.amount,
+          originalAmount: d.originalAmount,
+          stationNumber: d.stationNumber,
+          ...(d.durationSeconds ? { durationSeconds: d.durationSeconds } : {}),
+          jalaliDate: d.jalaliDate,
+          jalaliTime: d.jalaliTime,
+          status: d.status,
+          note: d.note.slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      void batch.commit().catch((err) => {
+        if (isTransientNetworkError(err)) return;
+        try {
+          handleFirestoreError(
+            err,
+            OperationType.WRITE,
+            `workspaces/${activeWorkspaceId}/debtors`,
+          );
+        } catch {
+          // logged
+        }
+      });
+    }
+  };
+
+  const handleSaveDailyRevenueOverride = async (
+    dateKey: string,
+    entry: DailyRevenueOverrideEntry,
+  ) => {
+    const cleanDateKey = dateKey.replace(/[^0-9/]/g, '').slice(0, 20);
+    const firestoreId = cleanDateKey.replace(/\//g, '-');
+    const nextMap = sanitizeDailyRevenueOverrides({
+      ...dailyRevenueOverridesRef.current,
+      [cleanDateKey]: entry,
+    });
+    dailyRevenueOverridesRef.current = nextMap;
+    setDailyRevenueOverrides(nextMap);
+    safeSetLocalStorage(
+      LOCAL_KEYS.DAILY_REVENUE_OVERRIDES,
+      JSON.stringify(nextMap),
+    );
+
+    if (activeWorkspaceId && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(firestoreId)) {
+      const path = `workspaces/${activeWorkspaceId}/dailyRevenue/${firestoreId}`;
+      const jsonStr = JSON.stringify(nextMap[cleanDateKey] || entry).slice(0, 15500);
+      scheduleDebouncedWrite(
+        `dailyRevenue:${firestoreId}`,
+        async () => {
+          try {
+            await setDoc(
+              doc(db, 'workspaces', activeWorkspaceId, 'dailyRevenue', firestoreId),
+              {
+                ownerId: activeWorkspaceId,
+                jalaliDate: cleanDateKey,
+                dataJson: jsonStr,
+                updatedAt: serverTimestamp(),
+              },
+            );
+          } catch (err) {
+            if (isTransientNetworkError(err)) return;
+            try {
+              handleFirestoreError(err, OperationType.WRITE, path);
+            } catch {
+              // logged
+            }
+          }
+        },
+        DEFAULT_CLOUD_DEBOUNCE_MS,
+      );
+    }
   };
 
   const handleUpdateTransaction = async (
@@ -3610,6 +3905,9 @@ export default function App() {
     }
     if (prev.soundEnabled !== next.soundEnabled) {
       changedParts.push(next.soundEnabled ? 'روشن کردن زنگ‌ها' : 'بی‌صدا کردن زنگ‌ها');
+    }
+    if (next.voiceAlertsEnabled === false) {
+      cancelPendingVoiceRepeats();
     }
     if (Boolean(prev.voiceAlertsEnabled ?? true) !== Boolean(next.voiceAlertsEnabled ?? true)) {
       changedParts.push(
@@ -5447,11 +5745,21 @@ export default function App() {
               />
             </div>
             <span
-              className={`${brandFontClass} ${brandSizeClass} font-black tracking-[0.06em] sm:tracking-[0.08em] uppercase leading-none transition-all truncate`}
-              style={{
-                color: effectiveBrandColor,
-                textShadow: `0 0 18px ${hexToRgba(effectiveBrandColor, isDark ? 0.4 : 0.16)}`,
-              }}
+              className={`${brandFontClass} ${brandSizeClass} font-black tracking-[0.07em] sm:tracking-[0.09em] uppercase leading-none transition-all truncate`}
+              style={
+                isDark
+                  ? {
+                      backgroundImage: `linear-gradient(135deg, #ffffff 0%, ${effectiveBrandColor} 58%, ${hexToRgba(accent, 0.95)} 100%)`,
+                      WebkitBackgroundClip: 'text',
+                      backgroundClip: 'text',
+                      color: 'transparent',
+                      filter: `drop-shadow(0 0 14px ${hexToRgba(accent, 0.42)}) drop-shadow(0 2px 6px rgba(0, 0, 0, 0.5))`,
+                    }
+                  : {
+                      color: effectiveBrandColor,
+                      textShadow: `0 2px 10px ${hexToRgba(effectiveBrandColor, 0.18)}`,
+                    }
+              }
             >
               mrfifa
             </span>
@@ -6096,12 +6404,17 @@ export default function App() {
                   const isAlarm =
                     station.status === 'alarm' ||
                     station.coPlayer?.status === 'alarm';
+                  const stationKey = String(station.stationNumber) as '1' | '2' | '3' | '4';
+                  const stationAccent =
+                    settings.stationColors?.[stationKey] ||
+                    DEFAULT_STATION_COLORS[stationKey] ||
+                    accent;
                   const glowColor = isAlarm
-                    ? 'rgba(244, 63, 94, 0.58)'
-                    : hexToRgba(accent, 0.48);
+                    ? 'rgba(244, 63, 94, 0.65)'
+                    : hexToRgba(stationAccent, 0.52);
                   const glowSoft = isAlarm
-                    ? 'rgba(244, 63, 94, 0.25)'
-                    : hexToRgba(accent, 0.22);
+                    ? 'rgba(244, 63, 94, 0.3)'
+                    : hexToRgba(stationAccent, 0.28);
 
                   return (
                     <motion.div
@@ -6119,13 +6432,13 @@ export default function App() {
                           '--card-glow-soft': glowSoft,
                         } as React.CSSProperties
                       }
-                      className="group/card console-card-glow console-card-item relative flex flex-col rounded-2xl min-w-0 w-full max-w-full overflow-hidden"
+                      className="group/card console-card-glow console-card-item relative flex flex-col rounded-[20px] min-w-0 w-full max-w-full"
                     >
                       <div
                         aria-hidden="true"
-                        className="pointer-events-none absolute inset-0 rounded-2xl opacity-0 group-hover/card:opacity-100 transition-opacity duration-300 ease-out"
+                        className="pointer-events-none absolute inset-0 z-[5] rounded-[20px] opacity-0 group-hover/card:opacity-100 transition-opacity duration-300 ease-out"
                         style={{
-                          background: `radial-gradient(120% 90% at 50% 0%, ${glowSoft}, transparent 70%)`,
+                          background: `radial-gradient(120% 80% at 50% 0%, ${glowSoft}, transparent 68%)`,
                           boxShadow: `inset 0 0 0 1px ${glowColor}`,
                         }}
                       />
@@ -6137,6 +6450,7 @@ export default function App() {
                         onUpdateControllers={handleUpdateControllers}
                         onChangeAlarmSound={handleChangeAlarmSound}
                         onChangeRoundingMode={handleChangeRoundingMode}
+                        onChangeManualAdjustment={handleChangeManualAdjustment}
                         onTogglePause={handleTogglePause}
                         onExtendTime={handleExtendTime}
                         onChangeExtraRounds={handleChangeExtraRounds}
@@ -6242,6 +6556,9 @@ export default function App() {
                   onEditDebtor={handleEditDebtor}
                   onSettleDebtor={handleSettleDebtor}
                   onDeleteDebtor={handleDeleteDebtor}
+                  onImportDebtors={handleImportDebtors}
+                  revenueOverrides={dailyRevenueOverrides}
+                  onSaveRevenueOverride={handleSaveDailyRevenueOverride}
                   onAddExpense={handleAddExpense}
                   onDeleteExpense={handleDeleteExpense}
                   onAddShiftClosing={handleAddShiftClosing}

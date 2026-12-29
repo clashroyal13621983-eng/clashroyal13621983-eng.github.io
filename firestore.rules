@@ -102,7 +102,9 @@ service cloud.firestore {
           'brandColor', 'brandFont', 'brandSize', 'uiFontFa', 'uiFontEn',
           'overtimeRatePerHour', 'extraRoundPrice', 'coPlayerRatePerHour', 'roundingStep',
           'coOwnerEmail', 'tamperAlertsEnabled', 'colorMode', 'statsPinHash', 'loyaltyHoursTarget',
-          'stationColors', 'stationTitleSize', 'bankCards', 'voiceAlertsEnabled', 'updatedAt'
+          'stationColors', 'stationTitleSize', 'bankCards',
+          'voiceAlertsEnabled', 'voiceGender', 'voiceName', 'voiceRepeatMode',
+          'debtorSyncEnabled', 'debtorWebhookUrl', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
         && data.rate2Controllers is number && data.rate2Controllers >= 0 && data.rate2Controllers <= 100000000
@@ -113,6 +115,9 @@ service cloud.firestore {
         && data.posEndpoint is string && data.posEndpoint.size() <= 200
         && data.soundEnabled is bool
         && (!('voiceAlertsEnabled' in data) || data.voiceAlertsEnabled is bool)
+        && (!('voiceGender' in data) || (data.voiceGender is string && data.voiceGender in ['male', 'female']))
+        && (!('voiceName' in data) || (data.voiceName is string && data.voiceName.size() <= 160))
+        && (!('voiceRepeatMode' in data) || (data.voiceRepeatMode is string && data.voiceRepeatMode in ['once', 'alarm']))
         && data.themeColor is string && data.themeColor.size() >= 4 && data.themeColor.size() <= 16
         && data.surfaceTheme is string && data.surfaceTheme in ['slate', 'obsidian', 'graphite', 'emerald-dark', 'crimson-dark']
         && data.backgroundId is string && data.backgroundId in [
@@ -139,6 +144,8 @@ service cloud.firestore {
         && (!('stationColors' in data) || isValidStationColors(data.stationColors))
         && (!('stationTitleSize' in data) || (data.stationTitleSize is string && data.stationTitleSize in ['sm', 'md', 'lg', 'xl']))
         && (!('bankCards' in data) || isValidBankCardsList(data.bankCards))
+        && (!('debtorSyncEnabled' in data) || data.debtorSyncEnabled is bool)
+        && (!('debtorWebhookUrl' in data) || (data.debtorWebhookUrl is string && data.debtorWebhookUrl.size() <= 300))
         && data.updatedAt == request.time;
     }
 
@@ -150,7 +157,8 @@ service cloud.firestore {
         ])
         && cp.keys().hasOnly([
           'status', 'mode', 'startTimeMs', 'targetEndTimeMs', 'durationMinutes',
-          'isPaused', 'pausedAtMs', 'accumulatedPausedMs', 'customerName'
+          'isPaused', 'pausedAtMs', 'accumulatedPausedMs', 'customerName',
+          'alert5Sent', 'alertEndSent'
         ])
         && cp.status is string && cp.status in ['idle', 'running', 'alarm']
         && cp.mode is string && cp.mode in ['timed', 'open']
@@ -160,7 +168,9 @@ service cloud.firestore {
         && cp.isPaused is bool
         && cp.pausedAtMs is number && cp.pausedAtMs >= 0
         && cp.accumulatedPausedMs is number && cp.accumulatedPausedMs >= 0
-        && cp.customerName is string && cp.customerName.size() <= 80;
+        && cp.customerName is string && cp.customerName.size() <= 80
+        && (!('alert5Sent' in cp) || cp.alert5Sent is bool)
+        && (!('alertEndSent' in cp) || cp.alertEndSent is bool);
     }
 
     function isValidActiveStation(data, userId, stationId) {
@@ -174,8 +184,9 @@ service cloud.firestore {
           'ownerId', 'stationNumber', 'status', 'mode', 'controllers',
           'startTimeMs', 'targetEndTimeMs', 'durationMinutes',
           'isPaused', 'pausedAtMs', 'accumulatedPausedMs', 'alarmSound',
-          'customerName', 'roundingMode', 'buffetAmount', 'buffetSummary', 'extraRounds', 'coPlayer',
-          'prepaidAmount', 'prepaidMethod', 'prepaidCashAmount', 'prepaidCardId', 'prepaidRef', 'updatedAt'
+          'customerName', 'roundingMode', 'manualAdjustment', 'buffetAmount', 'buffetSummary', 'extraRounds', 'coPlayer',
+          'prepaidAmount', 'prepaidMethod', 'prepaidCashAmount', 'prepaidCardId', 'prepaidRef',
+          'alert5Sent', 'alertEndSent', 'updatedAt'
         ])
         && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
         && data.stationNumber is number
@@ -195,6 +206,7 @@ service cloud.firestore {
         && data.alarmSound is string && data.alarmSound in ['whistle', 'stadium', 'champions', 'bell', 'arcade', 'gong', 'siren', 'goal', 'chime', 'sonar']
         && data.customerName is string && data.customerName.size() <= 80
         && data.roundingMode is string && data.roundingMode in ['none', 'up', 'down']
+        && (!('manualAdjustment' in data) || (data.manualAdjustment is number && data.manualAdjustment >= -500000000 && data.manualAdjustment <= 500000000))
         && (!('buffetAmount' in data) || (data.buffetAmount is number && data.buffetAmount >= 0 && data.buffetAmount <= 500000000))
         && (!('buffetSummary' in data) || (data.buffetSummary is string && data.buffetSummary.size() <= 200))
         && (!('extraRounds' in data) || (data.extraRounds is number && data.extraRounds >= 0 && data.extraRounds <= 999))
@@ -204,6 +216,8 @@ service cloud.firestore {
         && (!('prepaidCashAmount' in data) || (data.prepaidCashAmount is number && data.prepaidCashAmount >= 0 && data.prepaidCashAmount <= 500000000))
         && (!('prepaidCardId' in data) || (data.prepaidCardId is string && data.prepaidCardId.size() <= 64))
         && (!('prepaidRef' in data) || (data.prepaidRef is string && data.prepaidRef.size() <= 60))
+        && (!('alert5Sent' in data) || data.alert5Sent is bool)
+        && (!('alertEndSent' in data) || data.alertEndSent is bool)
         && data.updatedAt == request.time;
     }
 
@@ -538,7 +552,9 @@ service cloud.firestore {
             'themeColor', 'surfaceTheme', 'backgroundId', 'bgColor',
             'brandColor', 'brandFont', 'brandSize', 'uiFontFa', 'uiFontEn',
             'overtimeRatePerHour', 'extraRoundPrice', 'coPlayerRatePerHour', 'roundingStep', 'coOwnerEmail', 'tamperAlertsEnabled', 'colorMode', 'statsPinHash', 'loyaltyHoursTarget',
-            'stationColors', 'stationTitleSize', 'bankCards', 'voiceAlertsEnabled', 'updatedAt'
+            'stationColors', 'stationTitleSize', 'bankCards',
+            'voiceAlertsEnabled', 'voiceGender', 'voiceName', 'voiceRepeatMode',
+            'debtorSyncEnabled', 'debtorWebhookUrl', 'updatedAt'
           ]))
           || (isSignedIn() && existing().coOwnerEmail == request.auth.token.email && request.auth.token.email.size() > 0
             && incoming().coOwnerEmail == existing().coOwnerEmail
@@ -548,7 +564,9 @@ service cloud.firestore {
               'themeColor', 'surfaceTheme', 'backgroundId', 'bgColor',
               'brandColor', 'brandFont', 'brandSize', 'uiFontFa', 'uiFontEn',
               'overtimeRatePerHour', 'extraRoundPrice', 'coPlayerRatePerHour', 'roundingStep', 'tamperAlertsEnabled', 'colorMode', 'statsPinHash', 'loyaltyHoursTarget',
-              'stationColors', 'stationTitleSize', 'bankCards', 'voiceAlertsEnabled', 'updatedAt'
+              'stationColors', 'stationTitleSize', 'bankCards',
+              'voiceAlertsEnabled', 'voiceGender', 'voiceName', 'voiceRepeatMode',
+              'debtorSyncEnabled', 'debtorWebhookUrl', 'updatedAt'
             ]))
         );
       allow delete: if false;
@@ -568,8 +586,9 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'status', 'mode', 'controllers', 'startTimeMs', 'targetEndTimeMs',
           'durationMinutes', 'isPaused', 'pausedAtMs', 'accumulatedPausedMs',
-          'alarmSound', 'customerName', 'roundingMode', 'buffetAmount', 'buffetSummary', 'extraRounds', 'coPlayer',
-          'prepaidAmount', 'prepaidMethod', 'prepaidCashAmount', 'prepaidCardId', 'prepaidRef', 'updatedAt'
+          'alarmSound', 'customerName', 'roundingMode', 'manualAdjustment', 'buffetAmount', 'buffetSummary', 'extraRounds', 'coPlayer',
+          'prepaidAmount', 'prepaidMethod', 'prepaidCashAmount', 'prepaidCardId', 'prepaidRef',
+          'alert5Sent', 'alertEndSent', 'updatedAt'
         ]);
       allow delete: if false;
     }
@@ -752,6 +771,21 @@ service cloud.firestore {
         && incoming().ownerId == existing().ownerId
         && incoming().diff(existing()).affectedKeys().hasOnly(['price', 'updatedAt']);
       allow delete: if isValidId(userId) && isValidId(itemId) && isWorkspaceMember(userId);
+    }
+
+    match /workspaces/{userId}/dailyRevenue/{dateKey} {
+      allow get: if isValidId(userId) && dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') && isWorkspaceMember(userId);
+      allow list: if isValidId(userId) && isWorkspaceMember(userId) && existing().ownerId == userId;
+      allow create, update: if isValidId(userId)
+        && dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && isWorkspaceMember(userId)
+        && incoming().keys().hasAll(['ownerId', 'jalaliDate', 'dataJson', 'updatedAt'])
+        && incoming().keys().hasOnly(['ownerId', 'jalaliDate', 'dataJson', 'updatedAt'])
+        && incoming().ownerId is string && incoming().ownerId == userId && isValidId(incoming().ownerId)
+        && incoming().jalaliDate is string && incoming().jalaliDate.size() >= 8 && incoming().jalaliDate.size() <= 20
+        && incoming().dataJson is string && incoming().dataJson.size() <= 16000
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(userId) && dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$') && isWorkspaceMember(userId);
     }
   }
 }

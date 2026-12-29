@@ -31,6 +31,9 @@ import {
   type CreditEntryType,
   type CreditLedgerEntry,
   type CustomerRecord,
+  type DailyDeviceOverride,
+  type DailyRevenueOverrideEntry,
+  type DailyRevenueOverridesMap,
   type DebtorRecord,
   type DebtorStatus,
   type ExpenseCategory,
@@ -78,6 +81,10 @@ export const LOCAL_KEYS = {
   LAST_BACKUP_AT: 'mrfifa_last_backup_at_v1',
   KEEP_AWAKE: 'mrfifa_keep_awake_v1',
   VOICE_ANNOUNCED_FLAGS: 'mrfifa_voice_announced_v1',
+  DEBTOR_SYNC_TOKEN: 'mrfifa_debtor_sync_token_v1',
+  DEBTOR_SYNC_QUEUE: 'mrfifa_debtor_sync_queue_v1',
+  DEBTOR_SYNC_LOG: 'mrfifa_debtor_sync_log_v1',
+  DAILY_REVENUE_OVERRIDES: 'mrfifa_daily_revenue_overrides_v1',
 } as const;
 
 export interface LastBackupRecord {
@@ -344,6 +351,10 @@ export function sanitizeSettings(raw: unknown): ShopSettings {
     voiceAlertsEnabled: Boolean(
       src.voiceAlertsEnabled ?? DEFAULT_SHOP_SETTINGS.voiceAlertsEnabled ?? true,
     ),
+    voiceGender: src.voiceGender === 'female' ? 'female' : 'male',
+    voiceName:
+      typeof src.voiceName === 'string' ? src.voiceName.trim().slice(0, 160) : '',
+    voiceRepeatMode: src.voiceRepeatMode === 'alarm' ? 'alarm' : 'once',
     themeColor: sanitizeColorHex(
       src.themeColor,
       DEFAULT_SHOP_SETTINGS.themeColor,
@@ -396,7 +407,108 @@ export function sanitizeSettings(raw: unknown): ShopSettings {
       ? src.stationTitleSize
       : DEFAULT_SHOP_SETTINGS.stationTitleSize ?? 'lg',
     bankCards: sanitizeBankCards(src.bankCards),
+    debtorSyncEnabled: Boolean(src.debtorSyncEnabled ?? false),
+    debtorWebhookUrl: sanitizeWebhookUrl(src.debtorWebhookUrl),
   };
+}
+
+export function sanitizeWebhookUrl(val: unknown): string {
+  if (typeof val !== 'string') return '';
+  const trimmed = val.trim().slice(0, 300);
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    const proto = parsed.protocol.toLowerCase();
+    if (proto === 'https:') return trimmed;
+    if (proto === 'http:') {
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host.startsWith('192.168.') ||
+        host.startsWith('10.') ||
+        host.endsWith('.local')
+      ) {
+        return trimmed;
+      }
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+export function sanitizeDailyRevenueOverrides(
+  raw: unknown,
+): DailyRevenueOverridesMap {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: DailyRevenueOverridesMap = {};
+  const clamp = (v: unknown): number | undefined => {
+    if (v === undefined || v === null || v === '') return undefined;
+    const n = Math.round(Number(v));
+    if (!Number.isFinite(n)) return undefined;
+    return Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, n));
+  };
+  for (const [dateKey, entryRaw] of Object.entries(raw as Record<string, unknown>)) {
+    if (!dateKey || dateKey.length > 20 || !entryRaw || typeof entryRaw !== 'object') {
+      continue;
+    }
+    const e = entryRaw as Partial<DailyRevenueOverrideEntry>;
+    const devices: Partial<Record<'1' | '2' | '3' | '4', DailyDeviceOverride>> = {};
+    const srcDevs =
+      e.devices && typeof e.devices === 'object'
+        ? (e.devices as Record<string, unknown>)
+        : {};
+    for (const k of ['1', '2', '3', '4'] as const) {
+      const dRaw = srcDevs[k];
+      if (!dRaw || typeof dRaw !== 'object') continue;
+      const d = dRaw as Partial<DailyDeviceOverride>;
+      const clean: DailyDeviceOverride = {};
+      const pos = clamp(d.pos);
+      const cash = clamp(d.cash);
+      const cardToCard = clamp(d.cardToCard);
+      const debt = clamp(d.debt);
+      const cardAndPos = clamp(d.cardAndPos);
+      const cashAndPos = clamp(d.cashAndPos);
+      if (pos !== undefined) clean.pos = pos;
+      if (cash !== undefined) clean.cash = cash;
+      if (cardToCard !== undefined) clean.cardToCard = cardToCard;
+      if (debt !== undefined) clean.debt = debt;
+      if (cardAndPos !== undefined) clean.cardAndPos = cardAndPos;
+      if (cashAndPos !== undefined) clean.cashAndPos = cashAndPos;
+      if (d.updatedJalaliDate) {
+        clean.updatedJalaliDate = String(d.updatedJalaliDate).slice(0, 20);
+      }
+      if (d.updatedJalaliTime) {
+        clean.updatedJalaliTime = String(d.updatedJalaliTime).slice(0, 16);
+      }
+      if (Object.keys(clean).length > 0) {
+        devices[k] = clean;
+      }
+    }
+    const rawProfit = e.manualProfitOverride;
+    const manualProfitOverride =
+      rawProfit === null || rawProfit === undefined
+        ? null
+        : Number.isFinite(Number(rawProfit))
+          ? Math.max(
+              -SCHEMA_LIMITS.MAX_AMOUNT,
+              Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(rawProfit))),
+            )
+          : null;
+    out[dateKey] = {
+      jalaliDate: String(e.jalaliDate || dateKey).slice(0, 20),
+      devices,
+      manualProfitOverride,
+      updatedJalaliDate: e.updatedJalaliDate
+        ? String(e.updatedJalaliDate).slice(0, 20)
+        : undefined,
+      updatedJalaliTime: e.updatedJalaliTime
+        ? String(e.updatedJalaliTime).slice(0, 16)
+        : undefined,
+    };
+  }
+  return out;
 }
 
 export function sanitizeStations(raw: unknown): StationState[] {
@@ -461,6 +573,15 @@ export function sanitizeStations(raw: unknown): StationState[] {
       roundingMode: isValidRoundingMode(candidate.roundingMode)
         ? candidate.roundingMode
         : 'none',
+      manualAdjustment: isActive
+        ? Math.max(
+            -SCHEMA_LIMITS.MAX_AMOUNT,
+            Math.min(
+              SCHEMA_LIMITS.MAX_AMOUNT,
+              Math.round(Number(candidate.manualAdjustment) || 0),
+            ),
+          )
+        : 0,
       buffetAmount: Math.max(
         0,
         Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Number(candidate.buffetAmount) || 0),
@@ -498,6 +619,8 @@ export function sanitizeStations(raw: unknown): StationState[] {
       prepaidRef: isActive
         ? String(candidate.prepaidRef || '').slice(0, SCHEMA_LIMITS.POS_REF_MAX)
         : '',
+      alert5Sent: isActive ? Boolean(candidate.alert5Sent) : false,
+      alertEndSent: isActive ? Boolean(candidate.alertEndSent) : false,
     };
   });
 }
@@ -541,6 +664,8 @@ export function sanitizeCoPlayer(raw: unknown): CoPlayerState {
       0,
       SCHEMA_LIMITS.CUSTOMER_NAME_MAX,
     ),
+    alert5Sent: active ? Boolean(c.alert5Sent) : false,
+    alertEndSent: active ? Boolean(c.alertEndSent) : false,
   };
 }
 

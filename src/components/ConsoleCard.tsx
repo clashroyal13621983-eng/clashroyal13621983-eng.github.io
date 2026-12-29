@@ -6,6 +6,7 @@ import {
   ArrowUp,
   Bell,
   BellOff,
+  Check,
   Clock,
   Coffee,
   Coins,
@@ -30,7 +31,6 @@ import {
   SCHEMA_LIMITS,
   STATION_ACCENT_SWATCHES,
   STATION_TITLE_SIZE_OPTIONS,
-  SURFACE_THEMES,
   createDefaultCoPlayer,
   formatCardNumber,
   getCardShortLabel,
@@ -86,6 +86,10 @@ interface ConsoleCardProps {
     stationNumber: 1 | 2 | 3 | 4,
     roundingMode: RoundingMode,
   ) => void;
+  onChangeManualAdjustment?: (
+    stationNumber: 1 | 2 | 3 | 4,
+    manualAdjustment: number,
+  ) => void;
   onTogglePause: (stationNumber: 1 | 2 | 3 | 4) => void;
   onExtendTime: (stationNumber: 1 | 2 | 3 | 4, addMinutes: number) => void;
   onChangeExtraRounds?: (stationNumber: 1 | 2 | 3 | 4, delta: number) => void;
@@ -107,7 +111,7 @@ interface ConsoleCardProps {
   onChangeStationColor?: (stationNumber: 1 | 2 | 3 | 4, color: string) => void;
   onRequestCheckout: (
     station: StationState,
-    method: PaymentMethod | 'debt',
+    method: PaymentMethod | 'debt' | 'pos_debt',
     liveAmount: number,
     elapsedSeconds: number,
     coAmount: number,
@@ -281,6 +285,7 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
   onUpdateControllers,
   onChangeAlarmSound,
   onChangeRoundingMode,
+  onChangeManualAdjustment,
   onTogglePause,
   onExtendTime,
   onChangeExtraRounds,
@@ -325,17 +330,28 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
   const [prepaidCardId, setPrepaidCardId] = useState<string>('');
   const [prepaidRef, setPrepaidRef] = useState<string>('');
   const [colorPickerOpen, setColorPickerOpen] = useState<boolean>(false);
+  const [alarmPickerOpen, setAlarmPickerOpen] = useState<boolean>(false);
+  const [draftAlarm, setDraftAlarm] = useState<AlarmSoundType>(station.alarmSound);
+  const [manualAdjInput, setManualAdjInput] = useState<string>('');
+  const [manualAdjSign, setManualAdjSign] = useState<1 | -1>(1);
 
   const isDark = settings.colorMode !== 'light';
 
   useEffect(() => {
-    if (!colorPickerOpen) return;
+    setDraftAlarm(station.alarmSound);
+  }, [station.alarmSound]);
+
+  useEffect(() => {
+    if (!colorPickerOpen && !alarmPickerOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setColorPickerOpen(false);
+      if (e.key === 'Escape') {
+        setColorPickerOpen(false);
+        setAlarmPickerOpen(false);
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [colorPickerOpen]);
+  }, [colorPickerOpen, alarmPickerOpen]);
 
   const resetIdleDrafts = (controllersOverride?: ControllerCount) => {
     setDraftMode('timed');
@@ -349,6 +365,8 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
     setPrepaidOtherDraft('');
     setPrepaidCardId('');
     setPrepaidRef('');
+    setManualAdjInput('');
+    setManualAdjSign(1);
     if (controllersOverride) {
       setDraftControllers(controllersOverride);
     }
@@ -378,9 +396,10 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
   const titleSizeClass =
     STATION_TITLE_SIZE_OPTIONS.find((opt) => opt.id === settings.stationTitleSize)
       ?.className || 'text-5xl sm:text-6xl';
+  const currentAlarmLabel =
+    ALARM_SOUND_OPTIONS.find((opt) => opt.id === station.alarmSound)?.label ||
+    'زنگ پایان';
   const bankCards = settings.bankCards || [];
-  const surface = SURFACE_THEMES[settings.surfaceTheme] ?? SURFACE_THEMES.slate;
-  const cardBg = isDark ? surface.cardBg : surface.lightCardBg;
   const roundingStep = settings.roundingStep || 5000;
   const roundingMode: RoundingMode = station.roundingMode || 'none';
 
@@ -580,8 +599,8 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
           ? 'rgba(245, 158, 11, 0.78)'
           : hexToRgba(accent, 0.65)
         : isDark
-          ? 'rgba(255, 255, 255, 0.22)'
-          : 'rgba(255, 255, 255, 0.58)';
+          ? 'rgba(255, 255, 255, 0.15)'
+          : 'rgba(255, 255, 255, 0.65)';
 
   // Status Badge Logic (Green = آزاد, Red = در حال استفاده, Amber = متوقف‌شده, Pulsing Red = پایان زمان)
   const statusConfig = isAlarm
@@ -624,8 +643,11 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
   const extraRoundPrice = Math.max(0, Number(settings.extraRoundPrice) || 0);
   const extraRoundsAmount = extraRounds * extraRoundPrice;
   const prepaidAmount = Math.max(0, Math.round(Number(station.prepaidAmount) || 0));
-  const totalBillAmount =
-    metrics.liveAmount + coMetrics.liveAmount + buffetAmount + extraRoundsAmount;
+  const manualAdjustment = Math.round(Number(station.manualAdjustment) || 0);
+  const totalBillAmount = Math.max(
+    0,
+    metrics.liveAmount + coMetrics.liveAmount + buffetAmount + extraRoundsAmount + manualAdjustment,
+  );
   const remainingDueAmount = Math.max(0, totalBillAmount - prepaidAmount);
 
   return (
@@ -637,180 +659,120 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
           : { scale: 1 }
       }
       transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
-      style={{
-        backgroundColor: cardBg,
-        borderColor: cardBorderColor,
-        borderTopColor: accent,
-      }}
-      className={`font-card-fa glass-card-surface relative z-[1] min-w-0 w-full max-w-full flex-1 h-full flex flex-col border border-t-[3px] rounded-2xl overflow-hidden transition-colors duration-300 ${
-        isAlarm ? 'ring-1 ring-rose-400/60' : ''
-      } ${launchBurst ? 'animate-start-aura' : ''}`}
+      style={
+        {
+          borderColor: cardBorderColor,
+          '--card-glow-color':
+            isAlarm || isCoAlarm || isP1Warning || isCoWarning
+              ? 'rgba(244, 63, 94, 0.58)'
+              : hexToRgba(accent, isRunning ? 0.54 : 0.36),
+          '--card-glow-soft':
+            isAlarm || isCoAlarm || isP1Warning || isCoWarning
+              ? 'rgba(244, 63, 94, 0.32)'
+              : hexToRgba(accent, isRunning ? 0.32 : 0.2),
+        } as React.CSSProperties
+      }
+      className={`font-card-fa station-glass-card relative z-[1] min-w-0 w-full max-w-full flex-1 h-full flex flex-col border rounded-[20px] overflow-hidden transition-all duration-300 ${
+        isAlarm ? 'ring-1 ring-rose-400/70' : ''
+      } ${(isP1Warning || isCoWarning) && !isAlarm ? 'station-warning-pulse' : ''} ${
+        launchBurst ? 'animate-start-aura' : ''
+      }`}
     >
-      {/* Visual header banner with pure large centered Station Number & corner Status Badge */}
-      <div className="relative min-h-[76px] sm:min-h-[86px] w-full overflow-hidden border-b border-white/20 dark:border-white/15 shrink-0 flex items-center justify-center">
+      {/* Vivid animated luminous top accent bar */}
+      <div
+        aria-hidden="true"
+        className="station-glow-bar h-[5px] w-full shrink-0 relative z-[3]"
+        style={{
+          background: `linear-gradient(90deg, ${hexToRgba(accent, 0.28)} 0%, ${accent} 32%, #ffffff 50%, ${accent} 68%, ${hexToRgba(accent, 0.28)} 100%)`,
+          boxShadow: `0 0 18px 2px ${hexToRgba(accent, 0.9)}, 0 4px 14px ${hexToRgba(accent, 0.55)}`,
+        }}
+      />
+
+      {/* Soft neon light bloom bleeding down from the top bar */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute top-0 inset-x-0 h-20 z-[1]"
+        style={{
+          background: `radial-gradient(ellipse 85% 100% at 50% 0%, ${hexToRgba(accent, isDark ? 0.34 : 0.2)} 0%, transparent 72%)`,
+        }}
+      />
+
+      {/* Subtle breathing aura for active stations */}
+      {isActive ? (
+        <div
+          aria-hidden="true"
+          className="station-active-aura pointer-events-none absolute inset-0 z-0"
+          style={{
+            background: `radial-gradient(ellipse at 50% 42%, ${hexToRgba(accent, isDark ? 0.38 : 0.18)} 0%, transparent 68%)`,
+          }}
+        />
+      ) : null}
+
+      {/* Visual header banner with pure large centered neon 3D Station Number & corner Status Badge */}
+      <div className="relative z-[2] min-h-[92px] sm:min-h-[104px] w-full overflow-hidden border-b border-white/15 shrink-0 flex items-center justify-center">
         <img
           src="/src/assets/images/console_station_card_1796968355718.jpg"
           alt={String(station.stationNumber)}
           referrerPolicy="no-referrer"
           className={`absolute inset-0 h-full w-full object-cover transition-all duration-500 ease-out group-hover/card:scale-105 ${
-            isDark ? 'opacity-45 group-hover/card:opacity-60' : 'opacity-25 group-hover/card:opacity-35'
+            isDark ? 'opacity-35 group-hover/card:opacity-50' : 'opacity-20 group-hover/card:opacity-30'
           }`}
         />
         <div
           className="absolute inset-0"
           style={{
             background: isDark
-              ? `radial-gradient(circle at 50% 50%, ${hexToRgba(accent, 0.34)} 0%, rgba(8, 13, 20, 0.78) 68%, rgba(8, 13, 20, 0.9) 100%)`
-              : `radial-gradient(circle at 50% 50%, ${hexToRgba(accent, 0.24)} 0%, rgba(255, 255, 255, 0.8) 70%, rgba(241, 245, 249, 0.92) 100%)`,
+              ? `radial-gradient(circle at 50% 50%, ${hexToRgba(accent, 0.42)} 0%, rgba(10, 15, 28, 0.72) 64%, rgba(6, 10, 20, 0.88) 100%)`
+              : `radial-gradient(circle at 50% 50%, ${hexToRgba(accent, 0.28)} 0%, rgba(255, 255, 255, 0.76) 68%, rgba(238, 242, 255, 0.9) 100%)`,
           }}
         />
 
-        {onChangeStationColor ? (
-          <button
-            type="button"
-            onClick={() => setColorPickerOpen((prev) => !prev)}
-            title="رنگ‌آمیزی سریع"
-            aria-label={`تغییر رنگ دستگاه ${station.stationNumber}`}
-            aria-expanded={colorPickerOpen}
-            style={{
-              borderColor: hexToRgba(accent, colorPickerOpen ? 0.85 : 0.45),
-              backgroundColor: colorPickerOpen
-                ? hexToRgba(accent, isDark ? 0.3 : 0.22)
-                : isDark
-                  ? 'rgba(8, 13, 20, 0.58)'
-                  : 'rgba(255, 255, 255, 0.78)',
-            }}
-            className="absolute top-2 right-2 z-10 inline-flex items-center justify-center w-7 h-7 rounded-lg border backdrop-blur-sm transition-all duration-150 hover:scale-105 active:scale-95 cursor-pointer"
-          >
-            <Palette className="w-3.5 h-3.5" style={{ color: accent }} />
-          </button>
-        ) : (
-          <span
-            aria-hidden="true"
-            className="absolute top-2 right-2.5 z-10 w-2.5 h-2.5 rounded-full shrink-0 shadow-sm"
-            style={{
-              backgroundColor: accent,
-              boxShadow: `0 0 8px ${hexToRgba(accent, 0.8)}`,
-            }}
-          />
-        )}
-
+        {/* Neon halo orb directly behind the large digit */}
         <div
-          className={`absolute top-2 left-2 z-10 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border text-[10px] font-bold shrink-0 leading-none ${statusConfig.badgeClass}`}
-        >
-          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusConfig.dotClass}`} />
-          <span>{statusConfig.label}</span>
+          aria-hidden="true"
+          className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 w-24 h-24 rounded-full blur-2xl"
+          style={{
+            backgroundColor: hexToRgba(accent, isDark ? 0.52 : 0.34),
+          }}
+        />
+
+        <span
+          aria-hidden="true"
+          className="absolute top-2.5 right-3 z-10 w-2.5 h-2.5 rounded-full shrink-0"
+          style={{
+            backgroundColor: accent,
+            boxShadow: `0 0 12px 2px ${hexToRgba(accent, 0.95)}`,
+          }}
+        />
+
+        <div className="absolute top-2 left-2 z-10">
+          <div
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border text-[10px] font-bold shrink-0 leading-none backdrop-blur-md shadow-sm ${statusConfig.badgeClass}`}
+          >
+            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusConfig.dotClass}`} />
+            <span className="truncate">{statusConfig.label}</span>
+          </div>
         </div>
 
         <h2
           aria-label={String(station.stationNumber)}
           style={{
-            color: accent,
-            textShadow: isDark
-              ? `0 2px 14px ${hexToRgba(accent, 0.6)}, 0 1px 2px rgba(0,0,0,0.8)`
-              : `0 2px 10px ${hexToRgba(accent, 0.32)}, 0 1px 0 rgba(255,255,255,0.85)`,
+            backgroundImage: isDark
+              ? `linear-gradient(180deg, #ffffff 0%, #f8fafc 22%, ${accent} 68%, ${hexToRgba(accent, 0.85)} 100%)`
+              : `linear-gradient(180deg, ${accent} 0%, ${hexToRgba(accent, 0.72)} 100%)`,
+            WebkitTextStroke: isDark ? `1px ${hexToRgba('#ffffff', 0.22)}` : undefined,
+            filter: isDark
+              ? `drop-shadow(0 0 14px ${hexToRgba(accent, 0.85)}) drop-shadow(0 0 28px ${hexToRgba(accent, 0.5)}) drop-shadow(0 5px 8px rgba(0, 0, 0, 0.65))`
+              : `drop-shadow(0 3px 12px ${hexToRgba(accent, 0.45)}) drop-shadow(0 1px 0 rgba(255, 255, 255, 0.9))`,
           }}
-          className={`relative z-10 font-card-digits ${titleSizeClass} font-black leading-none tracking-tight text-center select-none px-12 py-2`}
+          className={`station-number-neon relative z-10 font-card-digits ${titleSizeClass} font-black leading-none tracking-tight text-center select-none px-12 py-2`}
         >
           {station.stationNumber}
         </h2>
       </div>
 
-      {/* Collapsible quick accent color picker */}
-      <AnimatePresence initial={false}>
-        {onChangeStationColor && colorPickerOpen && (
-          <motion.div
-            key="quick-color-tray"
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: 'auto' }}
-            exit={{ opacity: 0, height: 0 }}
-            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="overflow-hidden border-b border-white/15 shrink-0"
-            style={{
-              backgroundColor: isDark
-                ? 'rgba(8, 13, 20, 0.62)'
-                : 'rgba(241, 245, 249, 0.85)',
-            }}
-          >
-            <div className="px-2.5 py-2 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-800 dark:text-slate-100">
-                  <Palette className="w-3.5 h-3.5 shrink-0" style={{ color: accent }} />
-                  <span>رنگ تأکید سریع</span>
-                </span>
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onChangeStationColor(
-                        station.stationNumber,
-                        DEFAULT_STATION_COLORS[stationKey],
-                      )
-                    }
-                    title="بازنشانی به رنگ پیش‌فرض"
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-slate-300/60 dark:border-white/15 text-[10px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10 transition-colors cursor-pointer"
-                  >
-                    <RotateCcw className="w-2.5 h-2.5" />
-                    <span>پیش‌فرض</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setColorPickerOpen(false)}
-                    aria-label="بستن انتخاب رنگ"
-                    className="inline-flex items-center justify-center w-5 h-5 rounded-md text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10 transition-colors cursor-pointer"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex items-center flex-wrap gap-1.5">
-                {STATION_ACCENT_SWATCHES.map((swatch) => {
-                  const active = accent.toLowerCase() === swatch.color.toLowerCase();
-                  return (
-                    <button
-                      key={swatch.color}
-                      type="button"
-                      title={swatch.label}
-                      aria-label={`رنگ ${swatch.label}`}
-                      onClick={() =>
-                        onChangeStationColor(station.stationNumber, swatch.color)
-                      }
-                      style={{
-                        backgroundColor: swatch.color,
-                        boxShadow: active
-                          ? `0 0 0 2px ${isDark ? '#0b1220' : '#ffffff'}, 0 0 0 4px ${swatch.color}`
-                          : undefined,
-                      }}
-                      className={`w-5 h-5 rounded-full transition-transform cursor-pointer ${
-                        active ? 'scale-110' : 'hover:scale-110 opacity-90 hover:opacity-100'
-                      }`}
-                    />
-                  );
-                })}
-
-                <label
-                  title="انتخاب رنگ دلخواه"
-                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-slate-300/60 dark:border-white/20 bg-white/50 dark:bg-black/35 text-[10px] font-bold text-slate-800 dark:text-slate-200 cursor-pointer hover:bg-white/75 dark:hover:bg-white/10 transition-colors mr-auto"
-                >
-                  <input
-                    type="color"
-                    value={/^#[0-9a-fA-F]{6}$/.test(accent) ? accent : DEFAULT_STATION_COLORS[stationKey]}
-                    onChange={(e) =>
-                      onChangeStationColor(station.stationNumber, e.target.value)
-                    }
-                    className="w-3.5 h-3.5 rounded-sm border-0 bg-transparent p-0 cursor-pointer"
-                  />
-                  <span>دلخواه</span>
-                </label>
-              </div>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
       {/* Compact Main Column Body */}
-      <div className="flex-1 min-w-0 flex flex-col justify-between p-2.5 sm:p-3 gap-1.5 sm:gap-2">
+      <div className="relative z-[1] flex-1 min-w-0 flex flex-col justify-between p-2.5 sm:p-3 gap-1.5 sm:gap-2">
         {/* Controller Count Selector (1 / 2 / 3 / 4 controllers) */}
         <div className="space-y-1 min-w-0">
           <div className="flex items-center justify-between gap-1.5 text-[11px] text-slate-800 dark:text-slate-200 min-w-0">
@@ -826,7 +788,7 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
               تومان
             </span>
           </div>
-          <div className="grid grid-cols-4 gap-1 p-0.5 bg-white/35 dark:bg-black/35 rounded-lg border border-white/35 dark:border-white/15">
+          <div className="grid grid-cols-4 gap-1 p-1 bg-white/40 dark:bg-black/40 rounded-xl border border-white/40 dark:border-white/15 backdrop-blur-sm shadow-inner">
             {([1, 2, 3, 4] as ControllerCount[]).map((cnt) => {
               const selected = activeControllers === cnt;
               return (
@@ -836,13 +798,18 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                   onClick={() => handleControllerSelect(cnt)}
                   style={
                     selected
-                      ? { backgroundColor: accent, color: accentFg }
+                      ? ({
+                          backgroundImage: `linear-gradient(145deg, ${accent} 0%, ${hexToRgba(accent, 0.76)} 100%)`,
+                          color: accentFg,
+                          '--btn-glow': hexToRgba(accent, 0.65),
+                          boxShadow: `0 4px 14px -4px ${hexToRgba(accent, 0.7)}, inset 0 1px 0 rgba(255,255,255,0.4)`,
+                        } as React.CSSProperties)
                       : undefined
                   }
-                  className={`min-w-0 py-1 px-0.5 rounded-md text-[11px] font-bold transition-all duration-150 active:scale-95 whitespace-nowrap cursor-pointer ${
+                  className={`min-w-0 py-1.5 px-0.5 rounded-lg text-[11px] font-bold transition-all duration-150 whitespace-nowrap cursor-pointer ${
                     selected
-                      ? 'shadow-sm'
-                      : 'text-slate-800 dark:text-slate-200 hover:bg-white/60 dark:hover:bg-white/10'
+                      ? 'btn-3d border border-white/25'
+                      : 'text-slate-800 dark:text-slate-200 hover:bg-white/60 dark:hover:bg-white/10 active:scale-95'
                   }`}
                 >
                   <span className="font-card-digits font-extrabold">{cnt}</span> دسته
@@ -850,43 +817,6 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
               );
             })}
           </div>
-        </div>
-
-        {/* Compact End-of-Time Alarm Selector & Test */}
-        <div className="flex items-center gap-1.5 bg-white/35 dark:bg-black/35 border border-white/35 dark:border-white/15 rounded-lg px-2 py-1 min-w-0">
-          <Bell className="w-3 h-3 shrink-0 text-amber-500 dark:text-amber-400" />
-          <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap shrink-0">
-            زنگ:
-          </span>
-          <select
-            aria-label={`نوع زنگ ${station.stationNumber}`}
-            value={station.alarmSound}
-            onChange={(e) =>
-              onChangeAlarmSound(
-                station.stationNumber,
-                e.target.value as AlarmSoundType,
-              )
-            }
-            className="flex-1 min-w-0 w-full truncate bg-transparent text-[11px] font-semibold text-slate-900 dark:text-slate-100 focus:outline-none cursor-pointer"
-          >
-            {ALARM_SOUND_OPTIONS.map((opt) => (
-              <option
-                key={opt.id}
-                value={opt.id}
-                className="bg-white dark:bg-[#0f1724] text-slate-900 dark:text-white"
-              >
-                {opt.label}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            title="پخش تست زنگ"
-            onClick={() => playEndAlarm(station.alarmSound)}
-            className="p-1 rounded-md bg-white/50 dark:bg-white/10 hover:bg-white/80 dark:hover:bg-white/20 text-slate-800 dark:text-slate-100 transition-colors shrink-0 cursor-pointer"
-          >
-            <Volume2 className="w-3 h-3" />
-          </button>
         </div>
 
         {/* IDLE vs ACTIVE MODE CONTROLS with smooth AnimatePresence enter/exit */}
@@ -902,19 +832,24 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
           >
             <div className="space-y-1.5 min-w-0">
               {/* Mode Switch: Timed vs Open Free Time */}
-              <div className="grid grid-cols-2 gap-1 p-0.5 bg-white/35 dark:bg-black/35 rounded-lg border border-white/35 dark:border-white/15">
+              <div className="grid grid-cols-2 gap-1 p-1 bg-white/40 dark:bg-black/40 rounded-xl border border-white/40 dark:border-white/15 backdrop-blur-sm shadow-inner">
                 <button
                   type="button"
                   onClick={() => setDraftMode('timed')}
                   style={
                     draftMode === 'timed'
-                      ? { backgroundColor: accent, color: accentFg }
+                      ? ({
+                          backgroundImage: `linear-gradient(145deg, ${accent} 0%, ${hexToRgba(accent, 0.78)} 100%)`,
+                          color: accentFg,
+                          '--btn-glow': hexToRgba(accent, 0.65),
+                          boxShadow: `0 4px 14px -4px ${hexToRgba(accent, 0.68)}, inset 0 1px 0 rgba(255,255,255,0.4)`,
+                        } as React.CSSProperties)
                       : undefined
                   }
-                  className={`flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-md text-[11px] font-bold transition-all duration-150 active:scale-95 whitespace-nowrap cursor-pointer ${
+                  className={`flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-lg text-[11px] font-bold transition-all duration-150 whitespace-nowrap cursor-pointer ${
                     draftMode === 'timed'
-                      ? 'shadow-sm'
-                      : 'text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      ? 'btn-3d border border-white/25'
+                      : 'text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white active:scale-95'
                   }`}
                 >
                   <Clock className="w-3 h-3 shrink-0" />
@@ -925,13 +860,18 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                   onClick={() => setDraftMode('open')}
                   style={
                     draftMode === 'open'
-                      ? { backgroundColor: accent, color: accentFg }
+                      ? ({
+                          backgroundImage: `linear-gradient(145deg, ${accent} 0%, ${hexToRgba(accent, 0.78)} 100%)`,
+                          color: accentFg,
+                          '--btn-glow': hexToRgba(accent, 0.65),
+                          boxShadow: `0 4px 14px -4px ${hexToRgba(accent, 0.68)}, inset 0 1px 0 rgba(255,255,255,0.4)`,
+                        } as React.CSSProperties)
                       : undefined
                   }
-                  className={`flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-md text-[11px] font-bold transition-all duration-150 active:scale-95 whitespace-nowrap cursor-pointer ${
+                  className={`flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-lg text-[11px] font-bold transition-all duration-150 whitespace-nowrap cursor-pointer ${
                     draftMode === 'open'
-                      ? 'shadow-sm'
-                      : 'text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      ? 'btn-3d border border-white/25'
+                      : 'text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white active:scale-95'
                   }`}
                 >
                   <InfinityIcon className="w-3 h-3 shrink-0" />
@@ -959,17 +899,19 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                           onClick={() => handlePresetClick(mins)}
                           style={
                             activePreset
-                              ? {
-                                  backgroundColor: hexToRgba(accent, isDark ? 0.32 : 0.2),
-                                  borderColor: hexToRgba(accent, 0.85),
+                              ? ({
+                                  backgroundImage: `linear-gradient(145deg, ${hexToRgba(accent, isDark ? 0.42 : 0.28)} 0%, ${hexToRgba(accent, isDark ? 0.24 : 0.14)} 100%)`,
+                                  borderColor: hexToRgba(accent, 0.9),
                                   color: isDark ? '#ffffff' : '#0f172a',
-                                }
+                                  '--btn-glow': hexToRgba(accent, 0.55),
+                                  boxShadow: `0 4px 12px -4px ${hexToRgba(accent, 0.55)}, inset 0 1px 0 rgba(255,255,255,0.28)`,
+                                } as React.CSSProperties)
                               : undefined
                           }
-                          className={`min-w-0 py-1 px-0.5 rounded-md text-[11px] font-card-digits font-bold transition-all duration-150 active:scale-95 border cursor-pointer whitespace-nowrap ${
+                          className={`btn-3d min-w-0 py-1.5 px-0.5 rounded-lg text-[11px] font-card-digits font-bold border cursor-pointer whitespace-nowrap ${
                             activePreset
-                              ? 'shadow-sm'
-                              : 'bg-white/35 dark:bg-black/30 border-white/35 dark:border-white/15 text-slate-800 dark:text-slate-200 hover:bg-white/60 dark:hover:bg-white/10'
+                              ? ''
+                              : 'bg-white/40 dark:bg-white/[0.06] border-white/35 dark:border-white/15 text-slate-800 dark:text-slate-200 hover:bg-white/60 dark:hover:bg-white/12'
                           }`}
                         >
                           {mins}m
@@ -1279,12 +1221,15 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                 type="button"
                 disabled={isActive}
                 onClick={handleStartClick}
-                style={{
-                  backgroundImage: `linear-gradient(135deg, ${accent} 0%, ${hexToRgba(accent, 0.85)} 100%)`,
-                  color: accentFg,
-                  boxShadow: `0 8px 20px ${hexToRgba(accent, 0.34)}`,
-                }}
-                className={`w-full min-h-[42px] inline-flex items-center justify-center gap-2 py-2 px-4 rounded-xl text-sm font-extrabold tracking-tight border border-white/25 hover:brightness-110 active:scale-[0.97] transition-all duration-150 whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                style={
+                  {
+                    backgroundImage: `linear-gradient(135deg, ${accent} 0%, ${hexToRgba(accent, 0.72)} 100%)`,
+                    color: accentFg,
+                    '--btn-glow': hexToRgba(accent, 0.8),
+                    boxShadow: `0 10px 26px -4px ${hexToRgba(accent, 0.6)}, 0 0 18px -6px ${hexToRgba(accent, 0.55)}, inset 0 1px 0 rgba(255, 255, 255, 0.45), inset 0 -2px 0 rgba(0, 0, 0, 0.22)`,
+                  } as React.CSSProperties
+                }
+                className={`btn-3d btn-shimmer w-full min-h-[44px] inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl text-sm font-extrabold tracking-tight border border-white/30 whitespace-nowrap cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                   startPulse ? 'animate-start-click' : ''
                 }`}
               >
@@ -1297,7 +1242,7 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                   type="button"
                   disabled
                   title="پس از شروع سفارش فعال می‌شود"
-                  className="min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg border bg-white/25 dark:bg-white/[0.06] border-white/25 dark:border-white/10 text-slate-500 dark:text-slate-400 text-[11px] font-semibold cursor-not-allowed whitespace-nowrap"
+                  className="min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-xl border bg-white/25 dark:bg-white/[0.06] border-white/25 dark:border-white/10 text-slate-500 dark:text-slate-400 text-[11px] font-semibold cursor-not-allowed whitespace-nowrap"
                 >
                   <Pause className="w-3 h-3 shrink-0" />
                   <span>توقف</span>
@@ -1308,9 +1253,9 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                   title="ریست تنظیمات پیش‌فرض"
                   disabled={!isDraftCustomized}
                   onClick={() => resetIdleDrafts(2)}
-                  className={`min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg border text-[11px] font-semibold transition-all duration-150 active:scale-95 whitespace-nowrap ${
+                  className={`min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-xl border text-[11px] font-semibold whitespace-nowrap ${
                     isDraftCustomized
-                      ? 'bg-white/45 dark:bg-white/15 hover:bg-white/70 dark:hover:bg-white/25 border-white/50 dark:border-white/20 text-slate-900 dark:text-white cursor-pointer'
+                      ? 'btn-3d bg-white/55 dark:bg-white/14 hover:bg-white/75 dark:hover:bg-white/22 border-white/50 dark:border-white/20 text-slate-900 dark:text-white cursor-pointer'
                       : 'bg-white/20 dark:bg-white/[0.04] border-white/20 dark:border-white/10 text-slate-500 dark:text-slate-500 cursor-not-allowed'
                   }`}
                 >
@@ -1420,10 +1365,17 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                   <button
                     type="button"
                     onClick={() => onTogglePause(station.stationNumber)}
-                    className={`min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg text-[11px] sm:text-xs font-extrabold border shadow-sm transition-all duration-150 active:scale-95 cursor-pointer ${
+                    style={
+                      {
+                        '--btn-glow': station.isPaused
+                          ? 'rgba(16, 185, 129, 0.6)'
+                          : 'rgba(245, 158, 11, 0.6)',
+                      } as React.CSSProperties
+                    }
+                    className={`btn-3d min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-xl text-[11px] sm:text-xs font-extrabold border cursor-pointer ${
                       station.isPaused
-                        ? 'bg-emerald-500 hover:bg-emerald-400 text-slate-950 border-emerald-300'
-                        : 'bg-amber-500 hover:bg-amber-400 text-slate-950 border-amber-300'
+                        ? 'bg-gradient-to-br from-emerald-400 to-emerald-600 text-slate-950 border-emerald-200/80'
+                        : 'bg-gradient-to-br from-amber-400 to-amber-600 text-slate-950 border-amber-200/80'
                     }`}
                   >
                     {station.isPaused ? (
@@ -1442,7 +1394,8 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                   <button
                     type="button"
                     onClick={() => onCancelSession(station.stationNumber)}
-                    className="min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/50 text-[11px] sm:text-xs font-bold text-rose-800 dark:text-rose-200 transition-all duration-150 active:scale-95 cursor-pointer"
+                    style={{ '--btn-glow': 'rgba(244, 63, 94, 0.5)' } as React.CSSProperties}
+                    className="btn-3d min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-xl bg-gradient-to-br from-rose-500/25 to-rose-600/35 border border-rose-400/55 text-[11px] sm:text-xs font-bold text-rose-800 dark:text-rose-100 cursor-pointer"
                   >
                     <RotateCcw className="w-3 h-3 shrink-0" />
                     <span className="truncate">ریست</span>
@@ -1454,7 +1407,8 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                     type="button"
                     onClick={() => onRequestTransfer(station.stationNumber)}
                     title="جابجایی مشتری و زمان فعال به میز آزاد دیگر"
-                    className="mt-1.5 w-full min-w-0 inline-flex items-center justify-center gap-1.5 py-1 px-2 rounded-lg bg-white/55 dark:bg-white/[0.07] hover:bg-white/80 dark:hover:bg-white/[0.14] border border-slate-300/75 dark:border-white/15 text-[11px] font-semibold text-slate-800 dark:text-slate-200 transition-all duration-150 active:scale-[0.98] cursor-pointer"
+                    style={{ '--btn-glow': hexToRgba(accent, 0.4) } as React.CSSProperties}
+                    className="btn-3d mt-1.5 w-full min-w-0 inline-flex items-center justify-center gap-1.5 py-1.5 px-2 rounded-xl bg-white/55 dark:bg-white/[0.08] border border-slate-300/75 dark:border-white/15 text-[11px] font-semibold text-slate-800 dark:text-slate-100 cursor-pointer"
                   >
                     <ArrowLeftRight
                       className="w-3 h-3 shrink-0"
@@ -1565,65 +1519,126 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                     </div>
                   ) : null}
 
-                  {/* Compact Per-Station Rounding Up / Exact / Down Toggle */}
-                  <div className="grid grid-cols-3 gap-1">
-                    <button
-                      type="button"
-                      title={`گرد به بالا به مضرب ${formatToman(roundingStep)} تومان`}
-                      onClick={() =>
-                        onChangeRoundingMode(
-                          station.stationNumber,
-                          roundingMode === 'up' ? 'none' : 'up',
-                        )
-                      }
-                      style={
-                        roundingMode === 'up'
-                          ? { backgroundColor: accent, color: accentFg }
-                          : undefined
-                      }
-                      className={`min-w-0 inline-flex items-center justify-center gap-0.5 py-1 px-1 rounded-md text-[10px] font-medium border transition-colors cursor-pointer ${
-                        roundingMode === 'up'
-                          ? 'border-transparent'
-                          : 'bg-slate-100/80 dark:bg-white/5 hover:bg-white dark:hover:bg-white/10 border-slate-300/70 dark:border-white/10 text-slate-700 dark:text-slate-300'
-                      }`}
-                    >
-                      <ArrowUp className="w-2.5 h-2.5 shrink-0" />
-                      <span className="truncate">گرد بالا</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onChangeRoundingMode(station.stationNumber, 'none')}
-                      className={`min-w-0 py-1 px-1 rounded-md text-[10px] font-medium border transition-colors cursor-pointer ${
-                        roundingMode === 'none'
-                          ? 'bg-slate-800 text-white dark:bg-white/20 dark:text-white border-slate-800 dark:border-white/30'
-                          : 'bg-slate-100/80 dark:bg-white/5 hover:bg-white dark:hover:bg-white/10 border-slate-300/70 dark:border-white/10 text-slate-600 dark:text-slate-400'
-                      }`}
-                    >
-                      دقیق
-                    </button>
-                    <button
-                      type="button"
-                      title={`گرد به پایین به مضرب ${formatToman(roundingStep)} تومان`}
-                      onClick={() =>
-                        onChangeRoundingMode(
-                          station.stationNumber,
-                          roundingMode === 'down' ? 'none' : 'down',
-                        )
-                      }
-                      style={
-                        roundingMode === 'down'
-                          ? { backgroundColor: accent, color: accentFg }
-                          : undefined
-                      }
-                      className={`min-w-0 inline-flex items-center justify-center gap-0.5 py-1 px-1 rounded-md text-[10px] font-medium border transition-colors cursor-pointer ${
-                        roundingMode === 'down'
-                          ? 'border-transparent'
-                          : 'bg-slate-100/80 dark:bg-white/5 hover:bg-white dark:hover:bg-white/10 border-slate-300/70 dark:border-white/10 text-slate-700 dark:text-slate-300'
-                      }`}
-                    >
-                      <ArrowDown className="w-2.5 h-2.5 shrink-0" />
-                      <span className="truncate">گرد پایین</span>
-                    </button>
+                  {/* Free-form Manual Rounding / Adjustment (unlimited add or subtract) */}
+                  <div className="space-y-1 pt-0.5 border-t border-slate-200/70 dark:border-white/10">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-slate-600 dark:text-slate-400 font-medium">
+                        گرد کردن / تغییر دستی مبلغ:
+                      </span>
+                      {manualAdjustment !== 0 ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (onChangeManualAdjustment) {
+                              onChangeManualAdjustment(station.stationNumber, 0);
+                            }
+                            if (roundingMode !== 'none') {
+                              onChangeRoundingMode(station.stationNumber, 'none');
+                            }
+                            setManualAdjInput('');
+                          }}
+                          className={`font-card-digits font-bold underline cursor-pointer ${
+                            manualAdjustment > 0
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-rose-600 dark:text-rose-400'
+                          }`}
+                          title="کلیک برای صفر کردن"
+                        >
+                          {manualAdjustment > 0 ? '+' : '−'}
+                          {formatToman(Math.abs(manualAdjustment))} ت
+                        </button>
+                      ) : roundingMode !== 'none' ? (
+                        <button
+                          type="button"
+                          onClick={() => onChangeRoundingMode(station.stationNumber, 'none')}
+                          className="text-slate-500 dark:text-slate-400 underline cursor-pointer"
+                        >
+                          حذف گرد
+                        </button>
+                      ) : null}
+                    </div>
+                    <div className="flex items-center gap-1 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => setManualAdjSign(1)}
+                        title="افزودن مبلغ"
+                        className={`w-6 h-6 shrink-0 inline-flex items-center justify-center rounded-md border text-[11px] font-black transition-colors cursor-pointer ${
+                          manualAdjSign === 1
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : 'bg-slate-100/80 dark:bg-white/5 border-slate-300/70 dark:border-white/10 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <Plus className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setManualAdjSign(-1)}
+                        title="کسر مبلغ"
+                        className={`w-6 h-6 shrink-0 inline-flex items-center justify-center rounded-md border text-[11px] font-black transition-colors cursor-pointer ${
+                          manualAdjSign === -1
+                            ? 'bg-rose-600 text-white border-rose-600'
+                            : 'bg-slate-100/80 dark:bg-white/5 border-slate-300/70 dark:border-white/10 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <Minus className="w-3 h-3" />
+                      </button>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        aria-label={`تغییر دستی مبلغ دستگاه ${station.stationNumber}`}
+                        placeholder="هر مبلغی (تومان)"
+                        value={manualAdjInput}
+                        onChange={(e) =>
+                          setManualAdjInput(
+                            toEnglishDigits(e.target.value).replace(/[^\d]/g, ''),
+                          )
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const val = parseMoneyLocal(manualAdjInput);
+                            if (val > 0 && onChangeManualAdjustment) {
+                              const next = Math.max(
+                                -SCHEMA_LIMITS.MAX_AMOUNT,
+                                Math.min(
+                                  SCHEMA_LIMITS.MAX_AMOUNT,
+                                  manualAdjustment + manualAdjSign * val,
+                                ),
+                              );
+                              onChangeManualAdjustment(station.stationNumber, next);
+                              setManualAdjInput('');
+                            }
+                          }
+                        }}
+                        className="flex-1 min-w-0 h-6 bg-white/80 dark:bg-black/45 border border-slate-300/75 dark:border-white/15 rounded-md px-1.5 text-[10.5px] font-card-digits font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={!onChangeManualAdjustment || parseMoneyLocal(manualAdjInput) <= 0}
+                        onClick={() => {
+                          const val = parseMoneyLocal(manualAdjInput);
+                          if (val > 0 && onChangeManualAdjustment) {
+                            const next = Math.max(
+                              -SCHEMA_LIMITS.MAX_AMOUNT,
+                              Math.min(
+                                SCHEMA_LIMITS.MAX_AMOUNT,
+                                manualAdjustment + manualAdjSign * val,
+                              ),
+                            );
+                            onChangeManualAdjustment(station.stationNumber, next);
+                            setManualAdjInput('');
+                          }
+                        }}
+                        style={
+                          parseMoneyLocal(manualAdjInput) > 0
+                            ? { backgroundColor: accent, color: accentFg }
+                            : undefined
+                        }
+                        className="h-6 px-2 shrink-0 rounded-md border border-transparent text-[10px] font-bold disabled:opacity-40 disabled:bg-slate-200 dark:disabled:bg-white/10 disabled:text-slate-500 transition-all cursor-pointer disabled:cursor-not-allowed"
+                      >
+                        اعمال
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1958,7 +1973,7 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
               </div>
             </div>
 
-            {/* Compact Checkout Action Buttons: 1. Cash, 2. POS Card, 3. Card-to-Card, Debtor, Buffet */}
+            {/* Compact Checkout Action Buttons: frosted glass capsule chips */}
             <div className="space-y-1.5 pt-0.5">
               <div className="grid grid-cols-3 gap-1">
                 <button
@@ -1973,8 +1988,14 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                       coMetrics.elapsedSeconds,
                     )
                   }
-                  style={{ backgroundColor: accent, color: accentFg }}
-                  className="min-w-0 inline-flex items-center justify-center gap-1 py-2 px-1.5 rounded-xl text-[11px] font-bold shadow-sm hover:brightness-110 active:scale-95 transition-all whitespace-nowrap cursor-pointer"
+                  style={
+                    {
+                      backgroundImage: `linear-gradient(135deg, ${accent} 0%, ${hexToRgba(accent, 0.85)} 100%)`,
+                      color: accentFg,
+                      '--chip-glow': hexToRgba(accent, 0.6),
+                    } as React.CSSProperties
+                  }
+                  className="pay-chip pay-chip-active btn-shimmer min-w-0 inline-flex items-center justify-center gap-1 py-2 px-1.5 border border-white/25 text-[11px] font-bold hover:brightness-110 whitespace-nowrap cursor-pointer"
                 >
                   <Wallet className="w-3 h-3 shrink-0" />
                   <span className="truncate">نقدی</span>
@@ -1991,7 +2012,8 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                       coMetrics.elapsedSeconds,
                     )
                   }
-                  className="min-w-0 inline-flex items-center justify-center gap-1 py-2 px-1.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold shadow-sm active:scale-95 transition-all whitespace-nowrap cursor-pointer"
+                  style={{ '--chip-glow': 'rgba(56, 189, 248, 0.55)' } as React.CSSProperties}
+                  className="pay-chip pay-chip-active btn-shimmer min-w-0 inline-flex items-center justify-center gap-1 py-2 px-1.5 border border-sky-300/35 bg-gradient-to-br from-sky-500 to-blue-600 hover:from-sky-400 hover:to-blue-500 text-white text-[11px] font-bold whitespace-nowrap cursor-pointer"
                 >
                   <CreditCard className="w-3 h-3 shrink-0" />
                   <span className="truncate">پوز کارت</span>
@@ -2008,13 +2030,30 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                       coMetrics.elapsedSeconds,
                     )
                   }
-                  className="min-w-0 inline-flex items-center justify-center gap-1 py-2 px-1 rounded-xl bg-slate-800 hover:bg-slate-700 dark:bg-white/10 dark:hover:bg-white/15 border border-slate-700/80 dark:border-white/20 text-white text-[10px] sm:text-[11px] font-bold shadow-sm active:scale-95 transition-all whitespace-nowrap cursor-pointer"
+                  className="pay-chip min-w-0 inline-flex items-center justify-center gap-1 py-2 px-1 bg-slate-800/90 hover:bg-slate-700/90 dark:bg-white/10 dark:hover:bg-white/18 border border-slate-700/80 dark:border-white/20 text-white text-[10px] sm:text-[11px] font-bold whitespace-nowrap cursor-pointer"
                 >
                   <ArrowLeftRight className="w-3 h-3 shrink-0 text-emerald-400" />
                   <span className="truncate">کارت به کارت</span>
                 </button>
               </div>
-              <div className="grid grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)] gap-1.5">
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onRequestCheckout(
+                      station,
+                      'pos_debt',
+                      metrics.liveAmount,
+                      metrics.elapsedSeconds,
+                      coMetrics.liveAmount,
+                      coMetrics.elapsedSeconds,
+                    )
+                  }
+                  className="pay-chip min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/45 text-[10.5px] font-bold text-sky-800 dark:text-sky-200 whitespace-nowrap cursor-pointer"
+                >
+                  <CreditCard className="w-3 h-3 shrink-0" />
+                  <span className="truncate">پوز کارت + بدهکار</span>
+                </button>
                 <button
                   type="button"
                   onClick={() =>
@@ -2027,27 +2066,285 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                       coMetrics.elapsedSeconds,
                     )
                   }
-                  className="min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-slate-100/85 dark:bg-white/5 hover:bg-white dark:hover:bg-white/10 border border-slate-300/75 dark:border-white/10 text-[11px] font-semibold text-slate-700 dark:text-slate-300 active:scale-[0.98] transition-all whitespace-nowrap cursor-pointer"
+                  className="pay-chip min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 bg-slate-100/85 dark:bg-white/5 hover:bg-white dark:hover:bg-white/12 border border-slate-300/75 dark:border-white/12 text-[10.5px] font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap cursor-pointer"
                 >
                   <UserPlus className="w-3 h-3 shrink-0" />
-                  <span className="truncate">بدهکار (حساب دفتری)</span>
+                  <span className="truncate">بدهکار (دفتری)</span>
                 </button>
-
-                {onOpenBuffetForStation ? (
-                  <button
-                    type="button"
-                    onClick={() => onOpenBuffetForStation(station.stationNumber)}
-                    className="min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-[11px] font-bold text-amber-800 dark:text-amber-200 active:scale-[0.98] transition-all whitespace-nowrap cursor-pointer"
-                  >
-                    <Coffee className="w-3 h-3 shrink-0" />
-                    <span className="truncate">+ بوفه</span>
-                  </button>
-                ) : null}
               </div>
+              {onOpenBuffetForStation ? (
+                <button
+                  type="button"
+                  onClick={() => onOpenBuffetForStation(station.stationNumber)}
+                  className="btn-3d w-full min-w-0 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/45 text-[11px] font-bold text-amber-800 dark:text-amber-200 whitespace-nowrap cursor-pointer"
+                >
+                  <Coffee className="w-3 h-3 shrink-0" />
+                  <span className="truncate">+ افزودن بوفه</span>
+                </button>
+              ) : null}
             </div>
           </motion.div>
         )}
         </AnimatePresence>
+      </div>
+
+      {/* Collapsible bottom trays: Quick Color & Compact Alarm Popup */}
+      <AnimatePresence initial={false}>
+        {onChangeStationColor && colorPickerOpen ? (
+          <motion.div
+            key="quick-color-tray"
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: 'auto' }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            className="relative z-[2] overflow-hidden border-t border-slate-300/60 dark:border-white/12 shrink-0"
+            style={{
+              backgroundColor: isDark
+                ? 'rgba(8, 13, 22, 0.82)'
+                : 'rgba(241, 245, 249, 0.94)',
+            }}
+          >
+            <div className="px-2.5 py-2 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-800 dark:text-slate-100">
+                  <Palette className="w-3.5 h-3.5 shrink-0" style={{ color: accent }} />
+                  <span>رنگ تأکید سریع</span>
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChangeStationColor(
+                        station.stationNumber,
+                        DEFAULT_STATION_COLORS[stationKey],
+                      )
+                    }
+                    title="بازنشانی به رنگ پیش‌فرض"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-slate-300/60 dark:border-white/15 text-[10px] font-semibold text-slate-700 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                  >
+                    <RotateCcw className="w-2.5 h-2.5" />
+                    <span>پیش‌فرض</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setColorPickerOpen(false)}
+                    aria-label="بستن انتخاب رنگ"
+                    className="inline-flex items-center justify-center w-5 h-5 rounded-md text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center flex-wrap gap-1.5">
+                {STATION_ACCENT_SWATCHES.map((swatch) => {
+                  const active = accent.toLowerCase() === swatch.color.toLowerCase();
+                  return (
+                    <button
+                      key={swatch.color}
+                      type="button"
+                      title={swatch.label}
+                      aria-label={`رنگ ${swatch.label}`}
+                      onClick={() =>
+                        onChangeStationColor(station.stationNumber, swatch.color)
+                      }
+                      style={{
+                        backgroundColor: swatch.color,
+                        boxShadow: active
+                          ? `0 0 0 2px ${isDark ? '#0b1220' : '#ffffff'}, 0 0 0 4px ${swatch.color}`
+                          : undefined,
+                      }}
+                      className={`w-5 h-5 rounded-full transition-transform cursor-pointer ${
+                        active ? 'scale-110' : 'hover:scale-110 opacity-90 hover:opacity-100'
+                      }`}
+                    />
+                  );
+                })}
+
+                <label
+                  title="انتخاب رنگ دلخواه"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-slate-300/60 dark:border-white/20 bg-white/60 dark:bg-black/35 text-[10px] font-bold text-slate-800 dark:text-slate-200 cursor-pointer hover:bg-white/80 dark:hover:bg-white/10 transition-colors mr-auto"
+                >
+                  <input
+                    type="color"
+                    value={
+                      /^#[0-9a-fA-F]{6}$/.test(accent)
+                        ? accent
+                        : DEFAULT_STATION_COLORS[stationKey]
+                    }
+                    onChange={(e) =>
+                      onChangeStationColor(station.stationNumber, e.target.value)
+                    }
+                    className="w-3.5 h-3.5 rounded-sm border-0 bg-transparent p-0 cursor-pointer"
+                  />
+                  <span>دلخواه</span>
+                </label>
+              </div>
+            </div>
+          </motion.div>
+        ) : null}
+
+        {alarmPickerOpen ? (
+          <motion.div
+            key="alarm-picker-tray"
+            initial={{ opacity: 0, height: 0 }}
+            animate={{ opacity: 1, height: 'auto' }}
+            exit={{ opacity: 0, height: 0 }}
+            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+            className="relative z-[2] overflow-hidden border-t border-slate-300/60 dark:border-white/12 shrink-0"
+            style={{
+              backgroundColor: isDark
+                ? 'rgba(8, 13, 22, 0.86)'
+                : 'rgba(241, 245, 249, 0.95)',
+            }}
+          >
+            <div className="px-2.5 py-2 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-800 dark:text-slate-100">
+                  <Bell className="w-3.5 h-3.5 shrink-0" style={{ color: accent }} />
+                  <span>زنگ پایان دستگاه {station.stationNumber}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setAlarmPickerOpen(false)}
+                  aria-label="بستن تنظیمات زنگ"
+                  className="inline-flex items-center justify-center w-5 h-5 rounded-md text-slate-600 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10 transition-colors cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+
+              <div
+                role="radiogroup"
+                aria-label={`انتخاب صدای زنگ دستگاه ${station.stationNumber}`}
+                className="grid grid-cols-2 gap-1"
+              >
+                {ALARM_SOUND_OPTIONS.map((opt) => {
+                  const selected = draftAlarm === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      onClick={() => setDraftAlarm(opt.id)}
+                      style={
+                        selected
+                          ? {
+                              backgroundColor: hexToRgba(accent, isDark ? 0.24 : 0.16),
+                              borderColor: accent,
+                              color: isDark ? '#ffffff' : '#0f172a',
+                              boxShadow: `0 0 12px -4px ${hexToRgba(accent, 0.65)}`,
+                            }
+                          : undefined
+                      }
+                      className={`px-2 py-1.5 rounded-lg border text-[10.5px] font-bold text-right transition-all cursor-pointer truncate ${
+                        selected
+                          ? ''
+                          : 'bg-white/60 dark:bg-white/[0.05] border-slate-300/65 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-white/10'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => playEndAlarm(draftAlarm)}
+                  className="btn-3d inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg bg-white/75 dark:bg-white/10 hover:bg-white dark:hover:bg-white/15 border border-slate-300/75 dark:border-white/15 text-[10.5px] font-bold text-slate-800 dark:text-slate-100 cursor-pointer"
+                >
+                  <Volume2 className="w-3 h-3 shrink-0" style={{ color: accent }} />
+                  <span>تست صدا</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChangeAlarmSound(station.stationNumber, draftAlarm);
+                    setAlarmPickerOpen(false);
+                  }}
+                  style={{
+                    backgroundImage: `linear-gradient(135deg, ${accent} 0%, ${hexToRgba(accent, 0.85)} 100%)`,
+                    color: accentFg,
+                    boxShadow: `0 4px 12px -4px ${hexToRgba(accent, 0.6)}`,
+                  }}
+                  className="btn-3d btn-shimmer inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg border border-white/25 text-[10.5px] font-extrabold cursor-pointer"
+                >
+                  <Check className="w-3 h-3 shrink-0" />
+                  <span>ذخیره انتخاب</span>
+                </button>
+              </div>
+            </div>
+          </motion.div>
+        ) : null}
+      </AnimatePresence>
+
+      {/* Bottom compact footer: Quick Color + Alarm Bell Icon */}
+      <div
+        className="relative z-[1] shrink-0 px-2.5 py-1.5 border-t border-slate-300/50 dark:border-white/10 flex items-center justify-between gap-2"
+        style={{
+          backgroundColor: isDark
+            ? 'rgba(6, 10, 18, 0.42)'
+            : 'rgba(248, 250, 252, 0.68)',
+        }}
+      >
+        {onChangeStationColor ? (
+          <button
+            type="button"
+            onClick={() => {
+              setAlarmPickerOpen(false);
+              setColorPickerOpen((prev) => !prev);
+            }}
+            title="رنگ‌آمیزی سریع"
+            aria-label={`رنگ‌آمیزی سریع دستگاه ${station.stationNumber}`}
+            aria-expanded={colorPickerOpen}
+            style={{
+              borderColor: hexToRgba(accent, colorPickerOpen ? 0.85 : 0.35),
+              backgroundColor: colorPickerOpen
+                ? hexToRgba(accent, isDark ? 0.25 : 0.16)
+                : isDark
+                  ? 'rgba(255, 255, 255, 0.05)'
+                  : 'rgba(255, 255, 255, 0.72)',
+              boxShadow: colorPickerOpen
+                ? `0 0 12px -3px ${hexToRgba(accent, 0.65)}`
+                : undefined,
+            }}
+            className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full border backdrop-blur-sm text-[10.5px] font-bold text-slate-800 dark:text-slate-100 transition-all duration-150 hover:scale-[1.03] active:scale-[0.97] cursor-pointer"
+          >
+            <Palette className="w-3.5 h-3.5 shrink-0" style={{ color: accent }} />
+            <span>رنگ‌آمیزی سریع</span>
+          </button>
+        ) : (
+          <span className="h-7" aria-hidden="true" />
+        )}
+
+        <button
+          type="button"
+          onClick={() => {
+            setColorPickerOpen(false);
+            setDraftAlarm(station.alarmSound);
+            setAlarmPickerOpen((prev) => !prev);
+          }}
+          title={`تنظیمات زنگ (${currentAlarmLabel})`}
+          aria-label={`تنظیمات زنگ دستگاه ${station.stationNumber}: ${currentAlarmLabel}`}
+          aria-expanded={alarmPickerOpen}
+          style={{
+            borderColor: hexToRgba(accent, alarmPickerOpen ? 0.9 : 0.38),
+            backgroundColor: alarmPickerOpen
+              ? hexToRgba(accent, isDark ? 0.26 : 0.18)
+              : isDark
+                ? 'rgba(255, 255, 255, 0.05)'
+                : 'rgba(255, 255, 255, 0.72)',
+            boxShadow: alarmPickerOpen
+              ? `0 0 14px -3px ${hexToRgba(accent, 0.75)}`
+              : `0 0 10px -6px ${hexToRgba(accent, 0.5)}`,
+          }}
+          className="inline-flex items-center justify-center w-7 h-7 rounded-full border backdrop-blur-sm transition-all duration-200 hover:scale-105 active:scale-95 cursor-pointer"
+        >
+          <Bell className="w-3.5 h-3.5" style={{ color: accent }} />
+        </button>
       </div>
     </motion.section>
   );

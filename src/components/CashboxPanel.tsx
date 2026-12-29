@@ -1,900 +1,838 @@
 import React, { useMemo, useState } from 'react';
 import {
-  ArrowLeftRight,
-  Calculator,
+  Calendar,
   Check,
-  CheckCircle2,
-  ClipboardCheck,
+  Clock,
   Copy,
-  CreditCard,
-  Plus,
-  Receipt,
-  Trash2,
-  TrendingDown,
+  Edit3,
+  RotateCcw,
+  Save,
   TrendingUp,
-  Wallet,
+  X,
 } from 'lucide-react';
 import {
-  EXPENSE_CATEGORY_OPTIONS,
-  PAYMENT_METHOD_OPTIONS,
+  DEFAULT_STATION_COLORS,
   SCHEMA_LIMITS,
-  getExpenseCategoryLabel,
   getPaymentMethodLabel,
-  type ExpenseCategory,
+  type DailyDeviceAmounts,
+  type DailyDeviceOverride,
+  type DailyRevenueOverrideEntry,
+  type DailyRevenueOverridesMap,
+  type DebtorRecord,
   type ExpenseRecord,
-  type PaymentMethod,
   type ShiftClosingRecord,
+  type StationColorMap,
   type TransactionRecord,
 } from '../types/gamenet';
 import { formatToman, getJalaliStamp, toEnglishDigits } from '../utils/jalali';
 import { copyTextSafely } from '../utils/messaging';
+import { hexToRgba } from '../utils/theme';
 
 interface CashboxPanelProps {
   transactions: TransactionRecord[];
-  expenses: ExpenseRecord[];
-  shiftClosings: ShiftClosingRecord[];
-  localDeviceLabel: string;
-  onAddExpense: (params: {
-    title: string;
-    category: ExpenseCategory;
-    amount: number;
-    paymentMethod: PaymentMethod;
-    note: string;
-  }) => Promise<void>;
-  onDeleteExpense: (expenseId: string) => Promise<void>;
-  onAddShiftClosing: (
-    params: Omit<ShiftClosingRecord, 'id' | 'jalaliDate' | 'jalaliTime' | 'createdAtMs'>,
-  ) => Promise<void>;
-  onDeleteShiftClosing: (shiftId: string) => Promise<void>;
+  debtors?: DebtorRecord[];
+  stationColors?: StationColorMap;
+  dailyCostPerConsole?: number;
+  revenueOverrides?: DailyRevenueOverridesMap;
+  onSaveRevenueOverride?: (
+    dateKey: string,
+    entry: DailyRevenueOverrideEntry,
+  ) => Promise<void> | void;
+  // Kept optional for backwards-compatible callers; unused in the redesigned panel
+  expenses?: ExpenseRecord[];
+  shiftClosings?: ShiftClosingRecord[];
+  onAddExpense?: (data: unknown) => Promise<void> | void;
+  onDeleteExpense?: (id: string) => Promise<void> | void;
+  onCloseShift?: (data: unknown) => Promise<void> | void;
 }
 
-const OPENING_CASH_STORAGE_KEY = 'mrfifa_opening_cash_v1';
-const SHIFT_PRESETS = ['شیفت صبح', 'شیفت عصر', 'پایان شب'] as const;
+const STATION_KEYS = ['1', '2', '3', '4'] as const;
+type StationKey = (typeof STATION_KEYS)[number];
 
-function formatSignedToman(val: number, showPlus = false): string {
-  const rounded = Math.round(val);
-  if (rounded < 0) return `-${formatToman(Math.abs(rounded))}`;
-  if (rounded > 0 && showPlus) return `+${formatToman(rounded)}`;
-  return formatToman(rounded);
+const FIELD_META: {
+  key: keyof DailyDeviceAmounts;
+  label: string;
+  accentClass: string;
+}[] = [
+  { key: 'pos', label: 'پوز کارت', accentClass: 'text-sky-700 dark:text-sky-300' },
+  { key: 'cash', label: 'نقدی', accentClass: 'text-emerald-700 dark:text-emerald-300' },
+  {
+    key: 'cardToCard',
+    label: 'کارت به کارت',
+    accentClass: 'text-indigo-700 dark:text-indigo-300',
+  },
+  {
+    key: 'debt',
+    label: 'بدهکاری',
+    accentClass: 'text-rose-700 dark:text-rose-300',
+  },
+  {
+    key: 'cardAndPos',
+    label: 'کارت به کارت و پوز کارت (ترکیبی)',
+    accentClass: 'text-violet-700 dark:text-violet-300',
+  },
+  {
+    key: 'cashAndPos',
+    label: 'نقدی و پوز کارت (ترکیبی)',
+    accentClass: 'text-amber-700 dark:text-amber-300',
+  },
+];
+
+function emptyAmounts(): DailyDeviceAmounts {
+  return {
+    pos: 0,
+    cash: 0,
+    cardToCard: 0,
+    debt: 0,
+    cardAndPos: 0,
+    cashAndPos: 0,
+  };
+}
+
+function sumDeviceAmounts(a: DailyDeviceAmounts): number {
+  return a.pos + a.cash + a.cardToCard + a.debt + a.cardAndPos + a.cashAndPos;
+}
+
+function parseMoney(val: string): number {
+  const n = Math.round(Number(toEnglishDigits(val).replace(/[^\d]/g, '')) || 0);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, n));
+}
+
+function parseSignedMoney(val: string): number {
+  const clean = toEnglishDigits(val).trim();
+  const isNeg = clean.startsWith('-') || clean.startsWith('−');
+  const abs = parseMoney(clean);
+  return isNeg ? -abs : abs;
 }
 
 export const CashboxPanel: React.FC<CashboxPanelProps> = ({
   transactions,
-  expenses,
-  shiftClosings,
-  localDeviceLabel,
-  onAddExpense,
-  onDeleteExpense,
-  onAddShiftClosing,
-  onDeleteShiftClosing,
+  debtors = [],
+  stationColors,
+  dailyCostPerConsole = 0,
+  revenueOverrides = {},
+  onSaveRevenueOverride,
 }) => {
-  const [period, setPeriod] = useState<'today' | 'month'>('today');
-
-  // Expense form state
-  const [expTitle, setExpTitle] = useState('');
-  const [expCategory, setExpCategory] = useState<ExpenseCategory>('buffet_stock');
-  const [expAmount, setExpAmount] = useState('');
-  const [expMethod, setExpMethod] = useState<PaymentMethod>('cash');
-  const [expNote, setExpNote] = useState('');
-  const [expError, setExpError] = useState('');
-  const [expSaving, setExpSaving] = useState(false);
-
-  // Shift closing form state
-  const [operatorName, setOperatorName] = useState(localDeviceLabel || 'اپراتور شیفت');
-  const [shiftLabel, setShiftLabel] = useState<string>('پایان شب');
-  const [openingCash, setOpeningCash] = useState<string>(() => {
-    try {
-      const saved = window.localStorage.getItem(OPENING_CASH_STORAGE_KEY);
-      return saved && /^\d+$/.test(saved) ? saved : '0';
-    } catch {
-      return '0';
-    }
-  });
-  const [countedCash, setCountedCash] = useState<string>('');
-  const [shiftNote, setShiftNote] = useState<string>('');
-  const [shiftError, setShiftError] = useState('');
-  const [shiftSaving, setShiftSaving] = useState(false);
-  const [copiedShiftId, setCopiedShiftId] = useState<string | null>(null);
-
   const nowStamp = getJalaliStamp(new Date());
   const todayDate = nowStamp.jalaliDate;
-  const currentMonth = nowStamp.jalaliMonth;
 
-  const parseMoney = (val: string) =>
-    Math.max(
-      0,
-      Math.min(
-        SCHEMA_LIMITS.MAX_AMOUNT,
-        Number(toEnglishDigits(val).replace(/[^\d]/g, '')) || 0,
-      ),
-    );
+  const [selectedDate, setSelectedDate] = useState<string>(todayDate);
+  const [editingStation, setEditingStation] = useState<StationKey | null>(null);
+  const [draftFields, setDraftFields] = useState<Record<keyof DailyDeviceAmounts, string>>({
+    pos: '0',
+    cash: '0',
+    cardToCard: '0',
+    debt: '0',
+    cardAndPos: '0',
+    cashAndPos: '0',
+  });
+  const [editingProfit, setEditingProfit] = useState<boolean>(false);
+  const [draftProfit, setDraftProfit] = useState<string>('');
+  const [saving, setSaving] = useState<boolean>(false);
+  const [copiedReport, setCopiedReport] = useState<boolean>(false);
+  const [feedback, setFeedback] = useState<string>('');
 
-  const openingCashNum = parseMoney(openingCash);
-
-  const todayStats = useMemo(() => {
-    let cashIncome = 0;
-    let posIncome = 0;
-    let cardToCardIncome = 0;
-    let transactionsCount = 0;
+  const availableDates = useMemo(() => {
+    const set = new Set<string>([todayDate]);
     for (const tx of transactions) {
-      if (tx.jalaliDate !== todayDate) continue;
-      transactionsCount += 1;
-      if (tx.paymentMethod === 'pos') posIncome += tx.amount;
-      else if (tx.paymentMethod === 'card_to_card') cardToCardIncome += tx.amount;
-      else cashIncome += tx.amount;
+      if (tx.jalaliDate) set.add(tx.jalaliDate);
     }
-    let cashExpenses = 0;
-    let totalExpenses = 0;
-    for (const ex of expenses) {
-      if (ex.jalaliDate !== todayDate) continue;
-      totalExpenses += ex.amount;
-      if (ex.paymentMethod === 'cash') cashExpenses += ex.amount;
+    for (const d of debtors) {
+      if (d.jalaliDate) set.add(d.jalaliDate);
     }
-    const totalIncome = cashIncome + posIncome + cardToCardIncome;
-    return {
-      cashIncome,
-      posIncome,
-      cardToCardIncome,
-      totalIncome,
-      cashExpenses,
-      totalExpenses,
-      netProfit: totalIncome - totalExpenses,
-      transactionsCount,
-    };
-  }, [transactions, expenses, todayDate]);
+    for (const key of Object.keys(revenueOverrides)) {
+      if (key) set.add(key);
+    }
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [todayDate, transactions, debtors, revenueOverrides]);
 
-  const periodStats = useMemo(() => {
-    if (period === 'today') return todayStats;
-    let cashIncome = 0;
-    let posIncome = 0;
-    let cardToCardIncome = 0;
-    let transactionsCount = 0;
-    for (const tx of transactions) {
-      if (tx.jalaliMonth !== currentMonth) continue;
-      transactionsCount += 1;
-      if (tx.paymentMethod === 'pos') posIncome += tx.amount;
-      else if (tx.paymentMethod === 'card_to_card') cardToCardIncome += tx.amount;
-      else cashIncome += tx.amount;
-    }
-    let cashExpenses = 0;
-    let totalExpenses = 0;
-    for (const ex of expenses) {
-      if (ex.jalaliMonth !== currentMonth) continue;
-      totalExpenses += ex.amount;
-      if (ex.paymentMethod === 'cash') cashExpenses += ex.amount;
-    }
-    const totalIncome = cashIncome + posIncome + cardToCardIncome;
-    return {
-      cashIncome,
-      posIncome,
-      cardToCardIncome,
-      totalIncome,
-      cashExpenses,
-      totalExpenses,
-      netProfit: totalIncome - totalExpenses,
-      transactionsCount,
-    };
-  }, [period, todayStats, transactions, expenses, currentMonth]);
-
-  const visibleExpenses = useMemo(
-    () =>
-      expenses
-        .filter((ex) =>
-          period === 'today'
-            ? ex.jalaliDate === todayDate
-            : ex.jalaliMonth === currentMonth,
-        )
-        .sort((a, b) => b.createdAtMs - a.createdAtMs),
-    [expenses, period, todayDate, currentMonth],
+  const dateTransactions = useMemo(
+    () => transactions.filter((t) => t.jalaliDate === selectedDate),
+    [transactions, selectedDate],
   );
 
-  const expectedCashInDrawer =
-    openingCashNum + todayStats.cashIncome - todayStats.cashExpenses;
-  const hasCountedInput = toEnglishDigits(countedCash).replace(/[^\d]/g, '').length > 0;
-  const countedCashNum = parseMoney(countedCash);
-  const cashDifference = countedCashNum - expectedCashInDrawer;
+  const dateDebtors = useMemo(
+    () => debtors.filter((d) => d.jalaliDate === selectedDate),
+    [debtors, selectedDate],
+  );
 
-  const handleOpeningCashChange = (val: string) => {
-    const cleaned = toEnglishDigits(val).replace(/[^\d]/g, '');
-    setOpeningCash(cleaned);
-    try {
-      window.localStorage.setItem(OPENING_CASH_STORAGE_KEY, cleaned || '0');
-    } catch {
-      // Ignore storage quota errors
+  const autoByStation = useMemo(() => {
+    const result: Record<StationKey, DailyDeviceAmounts> = {
+      '1': emptyAmounts(),
+      '2': emptyAmounts(),
+      '3': emptyAmounts(),
+      '4': emptyAmounts(),
+    };
+    const lastTimestamp: Record<StationKey, { date: string; time: string; ms: number }> = {
+      '1': { date: selectedDate, time: '', ms: 0 },
+      '2': { date: selectedDate, time: '', ms: 0 },
+      '3': { date: selectedDate, time: '', ms: 0 },
+      '4': { date: selectedDate, time: '', ms: 0 },
+    };
+
+    const grouped = new Map<string, TransactionRecord[]>();
+    let standaloneTotal = 0;
+
+    for (const tx of dateTransactions) {
+      if (tx.stationNumber === 0) {
+        standaloneTotal += tx.amount;
+        continue;
+      }
+      const key = String(tx.stationNumber) as StationKey;
+      if (tx.endTimeMs >= lastTimestamp[key].ms) {
+        lastTimestamp[key] = {
+          date: tx.jalaliDate,
+          time: tx.jalaliTime,
+          ms: tx.endTimeMs,
+        };
+      }
+      const batchId =
+        tx.endTimeMs > 0
+          ? `${tx.stationNumber}_${tx.endTimeMs}`
+          : tx.id;
+      const list = grouped.get(batchId) || [];
+      list.push(tx);
+      grouped.set(batchId, list);
     }
+
+    for (const legs of grouped.values()) {
+      const stationKey = String(legs[0].stationNumber) as StationKey;
+      const bucket = result[stationKey];
+      const hasPos = legs.some((l) => l.paymentMethod === 'pos');
+      const hasCard = legs.some((l) => l.paymentMethod === 'card_to_card');
+      const hasCash = legs.some((l) => l.paymentMethod === 'cash');
+      const sumAll = legs.reduce((s, l) => s + l.amount, 0);
+
+      if (legs.length > 1 && hasCard && hasPos && !hasCash) {
+        bucket.cardAndPos += sumAll;
+      } else if (legs.length > 1 && hasCash && hasPos && !hasCard) {
+        bucket.cashAndPos += sumAll;
+      } else if (legs.length === 1 && legs[0].note.includes('ترکیبی: کارت به کارت + پوز')) {
+        bucket.cardAndPos += legs[0].amount;
+      } else if (legs.length === 1 && legs[0].note.includes('ترکیبی: نقدی + پوز')) {
+        bucket.cashAndPos += legs[0].amount;
+      } else if (hasCard && hasPos && hasCash) {
+        // Mixed 3-way payment: keep cash+pos grouped if present, card separately
+        const cashSum = legs.filter((l) => l.paymentMethod === 'cash').reduce((s, l) => s + l.amount, 0);
+        const posSum = legs.filter((l) => l.paymentMethod === 'pos').reduce((s, l) => s + l.amount, 0);
+        const cardSum = legs.filter((l) => l.paymentMethod === 'card_to_card').reduce((s, l) => s + l.amount, 0);
+        bucket.cashAndPos += cashSum + posSum;
+        bucket.cardToCard += cardSum;
+      } else {
+        for (const l of legs) {
+          if (l.paymentMethod === 'pos') bucket.pos += l.amount;
+          else if (l.paymentMethod === 'card_to_card') bucket.cardToCard += l.amount;
+          else bucket.cash += l.amount;
+        }
+      }
+    }
+
+    for (const d of dateDebtors) {
+      if (d.stationNumber >= 1 && d.stationNumber <= 4) {
+        const key = String(d.stationNumber) as StationKey;
+        const debtVal = Math.max(0, Number(d.originalAmount ?? d.amount) || 0);
+        result[key].debt += debtVal;
+        if (!lastTimestamp[key].time && d.jalaliTime) {
+          lastTimestamp[key].time = d.jalaliTime;
+        }
+      }
+    }
+
+    return { result, lastTimestamp, standaloneTotal };
+  }, [dateTransactions, dateDebtors, selectedDate]);
+
+  const activeOverrideEntry = revenueOverrides[selectedDate];
+
+  const effectiveByStation = useMemo(() => {
+    const out: Record<StationKey, DailyDeviceAmounts> = {
+      '1': { ...autoByStation.result['1'] },
+      '2': { ...autoByStation.result['2'] },
+      '3': { ...autoByStation.result['3'] },
+      '4': { ...autoByStation.result['4'] },
+    };
+    for (const k of STATION_KEYS) {
+      const ov = activeOverrideEntry?.devices?.[k];
+      if (!ov) continue;
+      for (const f of FIELD_META) {
+        if (typeof ov[f.key] === 'number') {
+          out[k][f.key] = ov[f.key] as number;
+        }
+      }
+    }
+    return out;
+  }, [autoByStation, activeOverrideEntry]);
+
+  const totals = useMemo(() => {
+    let allStationsTotal = 0;
+    const byStation: Record<StationKey, number> = {
+      '1': 0,
+      '2': 0,
+      '3': 0,
+      '4': 0,
+    };
+    for (const k of STATION_KEYS) {
+      const s = sumDeviceAmounts(effectiveByStation[k]);
+      byStation[k] = s;
+      allStationsTotal += s;
+    }
+    const baseDailyCost = Math.max(0, Math.round(Number(dailyCostPerConsole) || 0)) * 4;
+    const autoProfit = allStationsTotal + autoByStation.standaloneTotal - baseDailyCost;
+    const hasProfitOverride =
+      typeof activeOverrideEntry?.manualProfitOverride === 'number';
+    const effectiveProfit = hasProfitOverride
+      ? (activeOverrideEntry.manualProfitOverride as number)
+      : autoProfit;
+    return {
+      byStation,
+      allStationsTotal,
+      autoProfit,
+      effectiveProfit,
+      hasProfitOverride,
+      baseDailyCost,
+    };
+  }, [effectiveByStation, autoByStation.standaloneTotal, dailyCostPerConsole, activeOverrideEntry]);
+
+  const showToast = (msg: string) => {
+    setFeedback(msg);
+    window.setTimeout(() => setFeedback(''), 2500);
   };
 
-  const handleCreateExpense = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setExpError('');
-    const title = expTitle.trim().slice(0, SCHEMA_LIMITS.EXPENSE_TITLE_MAX);
-    const amount = parseMoney(expAmount);
-    if (!title) {
-      setExpError('عنوان هزینه را وارد کنید.');
-      return;
-    }
-    if (amount < 1) {
-      setExpError('مبلغ هزینه باید حداقل ۱ تومان باشد.');
-      return;
-    }
-    setExpSaving(true);
+  const openEditStation = (key: StationKey) => {
+    const vals = effectiveByStation[key];
+    setDraftFields({
+      pos: String(vals.pos),
+      cash: String(vals.cash),
+      cardToCard: String(vals.cardToCard),
+      debt: String(vals.debt),
+      cardAndPos: String(vals.cardAndPos),
+      cashAndPos: String(vals.cashAndPos),
+    });
+    setEditingStation(key);
+  };
+
+  const handleSaveStationEdit = async (key: StationKey) => {
+    if (!onSaveRevenueOverride) return;
+    setSaving(true);
     try {
-      await onAddExpense({
-        title,
-        category: expCategory,
-        amount,
-        paymentMethod: expMethod,
-        note: expNote.trim().slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
-      });
-      setExpTitle('');
-      setExpAmount('');
-      setExpMethod('cash');
-      setExpNote('');
-    } catch {
-      setExpError('خطا در ثبت هزینه.');
+      const stamp = getJalaliStamp(new Date());
+      const devOverride: DailyDeviceOverride = {
+        pos: parseMoney(draftFields.pos),
+        cash: parseMoney(draftFields.cash),
+        cardToCard: parseMoney(draftFields.cardToCard),
+        debt: parseMoney(draftFields.debt),
+        cardAndPos: parseMoney(draftFields.cardAndPos),
+        cashAndPos: parseMoney(draftFields.cashAndPos),
+        updatedJalaliDate: stamp.jalaliDate,
+        updatedJalaliTime: stamp.jalaliTime,
+      };
+      const nextEntry: DailyRevenueOverrideEntry = {
+        jalaliDate: selectedDate,
+        devices: {
+          ...(activeOverrideEntry?.devices || {}),
+          [key]: devOverride,
+        },
+        manualProfitOverride: activeOverrideEntry?.manualProfitOverride ?? null,
+        updatedJalaliDate: stamp.jalaliDate,
+        updatedJalaliTime: stamp.jalaliTime,
+      };
+      await onSaveRevenueOverride(selectedDate, nextEntry);
+      setEditingStation(null);
+      showToast(`مبالغ دستگاه ${key} با موفقیت ذخیره شد.`);
     } finally {
-      setExpSaving(false);
+      setSaving(false);
     }
   };
 
-  const handleCloseShift = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setShiftError('');
-    const op = operatorName.trim().slice(0, SCHEMA_LIMITS.OPERATOR_NAME_MAX);
-    const label = shiftLabel.trim().slice(0, SCHEMA_LIMITS.SHIFT_LABEL_MAX);
-    if (!op) {
-      setShiftError('نام تحویل‌دهنده / اپراتور را وارد کنید.');
-      return;
-    }
-    if (!label) {
-      setShiftError('عنوان شیفت را وارد کنید.');
-      return;
-    }
-    if (!hasCountedInput) {
-      setShiftError('مبلغ نقدی شمارش‌شده داخل صندوق را وارد کنید.');
-      return;
-    }
-    setShiftSaving(true);
+  const handleResetStationOverride = async (key: StationKey) => {
+    if (!onSaveRevenueOverride) return;
+    setSaving(true);
     try {
-      await onAddShiftClosing({
-        operatorName: op,
-        shiftLabel: label,
-        openingCash: openingCashNum,
-        cashIncome: todayStats.cashIncome,
-        posIncome: todayStats.posIncome,
-        cardToCardIncome: todayStats.cardToCardIncome,
-        totalIncome: todayStats.totalIncome,
-        cashExpenses: todayStats.cashExpenses,
-        totalExpenses: todayStats.totalExpenses,
-        expectedCashInDrawer,
-        countedCash: countedCashNum,
-        cashDifference,
-        netProfit: todayStats.netProfit,
-        transactionsCount: todayStats.transactionsCount,
-        note: shiftNote.trim().slice(0, SCHEMA_LIMITS.ALERT_DETAILS_MAX),
-      });
-      setCountedCash('');
-      setShiftNote('');
-    } catch {
-      setShiftError('خطا در ثبت گزارش بستن صندوق.');
+      const stamp = getJalaliStamp(new Date());
+      const nextDevices = { ...(activeOverrideEntry?.devices || {}) };
+      delete nextDevices[key];
+      const nextEntry: DailyRevenueOverrideEntry = {
+        jalaliDate: selectedDate,
+        devices: nextDevices,
+        manualProfitOverride: activeOverrideEntry?.manualProfitOverride ?? null,
+        updatedJalaliDate: stamp.jalaliDate,
+        updatedJalaliTime: stamp.jalaliTime,
+      };
+      await onSaveRevenueOverride(selectedDate, nextEntry);
+      setEditingStation(null);
+      showToast(`محاسبه دستگاه ${key} به حالت خودکار بازگشت.`);
     } finally {
-      setShiftSaving(false);
+      setSaving(false);
     }
   };
 
-  const handleCopyShiftSummary = async (s: ShiftClosingRecord) => {
-    const diffLabel =
-      s.cashDifference === 0
-        ? 'تراز کامل (0)'
-        : s.cashDifference > 0
-          ? `اضافی (+${formatToman(s.cashDifference)} تومان)`
-          : `کسری (-${formatToman(Math.abs(s.cashDifference))} تومان)`;
-    const text = [
-      `گزارش بستن صندوق MRFIFA GAME`,
-      `تاریخ: ${s.jalaliDate} — ساعت: ${s.jalaliTime}`,
-      `شیفت: ${s.shiftLabel} | اپراتور: ${s.operatorName}`,
-      `-------------------------`,
-      `موجودی اول شیفت (تنخواه): ${formatToman(s.openingCash)} تومان`,
-      `درآمد نقدی: ${formatToman(s.cashIncome)} تومان`,
-      `درآمد پوز کارت: ${formatToman(s.posIncome)} تومان`,
-      `درآمد کارت به کارت: ${formatToman(s.cardToCardIncome)} تومان`,
-      `جمع کل درآمد: ${formatToman(s.totalIncome)} تومان (${s.transactionsCount} تراکنش)`,
-      `هزینه نقدی: ${formatToman(s.cashExpenses)} تومان | کل هزینه‌ها: ${formatToman(s.totalExpenses)} تومان`,
-      `سود خالص واقعی: ${formatSignedToman(s.netProfit)} تومان`,
-      `-------------------------`,
-      `نقدی مورد انتظار صندوق: ${formatSignedToman(s.expectedCashInDrawer)} تومان`,
-      `نقدی شمارش‌شده: ${formatToman(s.countedCash)} تومان`,
-      `وضعیت صندوق: ${diffLabel}`,
-      s.note ? `توضیحات: ${s.note}` : '',
-    ]
-      .filter(Boolean)
-      .join('\n');
-    const ok = await copyTextSafely(text);
+  const handleSaveProfitEdit = async () => {
+    if (!onSaveRevenueOverride) return;
+    setSaving(true);
+    try {
+      const stamp = getJalaliStamp(new Date());
+      const nextEntry: DailyRevenueOverrideEntry = {
+        jalaliDate: selectedDate,
+        devices: { ...(activeOverrideEntry?.devices || {}) },
+        manualProfitOverride: parseSignedMoney(draftProfit),
+        updatedJalaliDate: stamp.jalaliDate,
+        updatedJalaliTime: stamp.jalaliTime,
+      };
+      await onSaveRevenueOverride(selectedDate, nextEntry);
+      setEditingProfit(false);
+      showToast('سود امروز مغازه ذخیره شد.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleResetProfitOverride = async () => {
+    if (!onSaveRevenueOverride) return;
+    setSaving(true);
+    try {
+      const stamp = getJalaliStamp(new Date());
+      const nextEntry: DailyRevenueOverrideEntry = {
+        jalaliDate: selectedDate,
+        devices: { ...(activeOverrideEntry?.devices || {}) },
+        manualProfitOverride: null,
+        updatedJalaliDate: stamp.jalaliDate,
+        updatedJalaliTime: stamp.jalaliTime,
+      };
+      await onSaveRevenueOverride(selectedDate, nextEntry);
+      setEditingProfit(false);
+      showToast('سود امروز به محاسبه خودکار بازگشت.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCopyReport = async () => {
+    const lines: string[] = [
+      `گزارش درآمد امروز از دستگاه‌ها — MRFIFA GAME`,
+      `تاریخ شمسی: ${selectedDate} | ساعت ثبت گزارش: ${nowStamp.jalaliTime}`,
+      '────────────────────',
+    ];
+    for (const k of STATION_KEYS) {
+      const data = effectiveByStation[k];
+      lines.push(`دستگاه ${k} (جمع: ${formatToman(totals.byStation[k])} تومان):`);
+      for (const f of FIELD_META) {
+        lines.push(`  • ${f.label}: ${formatToman(data[f.key])} تومان`);
+      }
+      lines.push('');
+    }
+    if (autoByStation.standaloneTotal > 0) {
+      lines.push(`بوفه / کافی‌شاپ مستقل: ${formatToman(autoByStation.standaloneTotal)} تومان`);
+    }
+    lines.push(`مجموع کل کارکرد همه دستگاه‌ها: ${formatToman(totals.allStationsTotal)} تومان`);
+    lines.push(
+      `مجموع سود امروز مغازه${totals.hasProfitOverride ? ' (ویرایش دستی)' : ''}: ${formatToman(totals.effectiveProfit)} تومان`,
+    );
+    const ok = await copyTextSafely(lines.join('\n'));
     if (ok) {
-      setCopiedShiftId(s.id);
-      window.setTimeout(() => {
-        setCopiedShiftId((curr) => (curr === s.id ? null : curr));
-      }, 2000);
+      setCopiedReport(true);
+      window.setTimeout(() => setCopiedReport(false), 2000);
     }
   };
 
-  const glassCard =
-    'bg-white/18 dark:bg-[#0f1724]/18 glass-card-surface border border-white/35 dark:border-white/20 rounded-2xl';
-  const glassInput =
-    'bg-white/55 dark:bg-black/45 border border-white/40 dark:border-white/15 rounded-xl text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500 transition-colors';
+  const sortedDayTxs = useMemo(
+    () =>
+      [...dateTransactions].sort((a, b) => (b.endTimeMs || 0) - (a.endTimeMs || 0)),
+    [dateTransactions],
+  );
 
   return (
-    <div className="space-y-6">
-      {/* Period toggle + date */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 p-1 bg-slate-200/80 dark:bg-black/40 rounded-xl border border-slate-300/80 dark:border-white/10">
-          {(
-            [
-              { id: 'today', label: `امروز (${todayDate})` },
-              { id: 'month', label: `این ماه (${currentMonth})` },
-            ] as const
-          ).map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setPeriod(item.id)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold font-digits transition-all cursor-pointer ${
-                period === item.id
-                  ? 'bg-emerald-600 text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
-        </div>
-        <span className="text-xs text-slate-600 dark:text-slate-400">
-          فرم بستن شیفت همیشه بر اساس آمار امروز (<span className="font-digits">{todayDate}</span>) محاسبه می‌شود.
-        </span>
-      </div>
-
-      {/* Top 4 KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className={`${glassCard} p-4 space-y-1.5`}>
-          <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
-            <span>جمع درآمد</span>
-            <TrendingUp className="w-4 h-4 text-emerald-500" />
+    <div className="space-y-4">
+      {/* Header & Date Selector */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5 bg-slate-100/80 dark:bg-white/[0.04] border border-slate-300/70 dark:border-white/10 rounded-2xl p-3.5">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 shrink-0">
+            <TrendingUp className="w-5 h-5" />
           </div>
-          <div className="font-digits text-xl font-bold text-emerald-700 dark:text-emerald-400">
-            {formatToman(periodStats.totalIncome)}{' '}
-            <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">تومان</span>
-          </div>
-          <div className="text-[11px] font-digits text-slate-600 dark:text-slate-400 truncate">
-            نقد: {formatToman(periodStats.cashIncome)} · پوز: {formatToman(periodStats.posIncome)} · کارت:{' '}
-            {formatToman(periodStats.cardToCardIncome)}
-          </div>
-        </div>
-
-        <div className={`${glassCard} p-4 space-y-1.5`}>
-          <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
-            <span>کل هزینه‌ها</span>
-            <TrendingDown className="w-4 h-4 text-rose-500" />
-          </div>
-          <div className="font-digits text-xl font-bold text-rose-600 dark:text-rose-400">
-            {formatToman(periodStats.totalExpenses)}{' '}
-            <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">تومان</span>
-          </div>
-          <div className="text-[11px] font-digits text-slate-600 dark:text-slate-400">
-            نقدی: {formatToman(periodStats.cashExpenses)} · بانکی:{' '}
-            {formatToman(Math.max(0, periodStats.totalExpenses - periodStats.cashExpenses))}
-          </div>
-        </div>
-
-        <div className={`${glassCard} p-4 space-y-1.5`}>
-          <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
-            <span>سود خالص واقعی</span>
-            <Calculator className="w-4 h-4 text-sky-500" />
-          </div>
-          <div
-            className={`font-digits text-xl font-bold ${
-              periodStats.netProfit >= 0
-                ? 'text-sky-700 dark:text-sky-400'
-                : 'text-rose-600 dark:text-rose-400'
-            }`}
-          >
-            {formatSignedToman(periodStats.netProfit)}{' '}
-            <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">تومان</span>
-          </div>
-          <div className="text-[11px] text-slate-600 dark:text-slate-400">
-            درآمد منهای کل هزینه‌های ثبت‌شده
-          </div>
-        </div>
-
-        <div className={`${glassCard} p-4 space-y-1.5`}>
-          <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
-            <span>نقدی مورد انتظار صندوق (امروز)</span>
-            <Wallet className="w-4 h-4 text-amber-500" />
-          </div>
-          <div
-            className={`font-digits text-xl font-bold ${
-              expectedCashInDrawer >= 0
-                ? 'text-amber-600 dark:text-amber-400'
-                : 'text-rose-600 dark:text-rose-400'
-            }`}
-          >
-            {formatSignedToman(expectedCashInDrawer)}{' '}
-            <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">تومان</span>
-          </div>
-          <div className="text-[11px] font-digits text-slate-600 dark:text-slate-400">
-            تنخواه + نقدی امروز − هزینه نقدی امروز
-          </div>
-        </div>
-      </div>
-
-      {/* Main Split: Expenses (left/first) + Shift Closing (right/second) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Expenses Column */}
-        <div className="lg:col-span-5 space-y-4">
-          <form onSubmit={handleCreateExpense} className={`${glassCard} p-4 sm:p-5 space-y-3.5`}>
-            <div className="flex items-center justify-between border-b border-slate-200/80 dark:border-white/10 pb-2.5">
-              <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white inline-flex items-center gap-2">
-                <Receipt className="w-4 h-4 text-rose-500" />
-                <span>ثبت هزینه جدید</span>
-              </h3>
-              <span className="font-digits text-[11px] text-slate-500 dark:text-slate-400">
-                {todayDate}
-              </span>
-            </div>
-
-            <label className="block">
-              <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
-                عنوان هزینه
-              </span>
-              <input
-                type="text"
-                required
-                maxLength={SCHEMA_LIMITS.EXPENSE_TITLE_MAX}
-                value={expTitle}
-                onChange={(e) => setExpTitle(e.target.value)}
-                placeholder="مثلاً خرید دانه قهوه یا تعمیر آنالوگ دسته"
-                className={`w-full ${glassInput} px-3 py-2 text-xs`}
-              />
-            </label>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              <label className="block">
-                <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
-                  دسته‌بندی
+          <div className="min-w-0">
+            <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white truncate">
+              درآمد امروز از دستگاه‌ها
+            </h3>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-1.5 flex-wrap">
+              <Calendar className="w-3 h-3 shrink-0" />
+              <span className="font-digits">{selectedDate}</span>
+              <span>•</span>
+              <Clock className="w-3 h-3 shrink-0" />
+              <span className="font-digits">{nowStamp.jalaliTime}</span>
+              {activeOverrideEntry?.updatedJalaliTime ? (
+                <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                  (آخرین ویرایش دستی: {activeOverrideEntry.updatedJalaliDate}{' '}
+                  {activeOverrideEntry.updatedJalaliTime})
                 </span>
-                <select
-                  value={expCategory}
-                  onChange={(e) => setExpCategory(e.target.value as ExpenseCategory)}
-                  className={`w-full ${glassInput} px-2.5 py-2 text-xs`}
-                >
-                  {EXPENSE_CATEGORY_OPTIONS.map((opt) => (
-                    <option
-                      key={opt.id}
-                      value={opt.id}
-                      className="bg-white dark:bg-[#0f1724] text-slate-900 dark:text-white"
-                    >
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              ) : null}
+            </p>
+          </div>
+        </div>
 
-              <label className="block">
-                <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
-                  مبلغ (تومان)
-                </span>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  required
-                  value={expAmount}
-                  onChange={(e) => setExpAmount(toEnglishDigits(e.target.value).replace(/[^\d]/g, ''))}
-                  placeholder="120000"
-                  className={`w-full ${glassInput} px-3 py-2 text-xs font-digits font-bold text-rose-700 dark:text-rose-300`}
-                />
-              </label>
-            </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <select
+            aria-label="انتخاب تاریخ شمسی"
+            value={selectedDate}
+            onChange={(e) => {
+              setSelectedDate(e.target.value);
+              setEditingStation(null);
+              setEditingProfit(false);
+            }}
+            className="bg-white dark:bg-black/50 border border-slate-300 dark:border-white/15 rounded-xl px-2.5 py-1.5 text-xs font-digits font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500 cursor-pointer"
+          >
+            {availableDates.map((d) => (
+              <option key={d} value={d} className="bg-white dark:bg-[#0f1724]">
+                {d === todayDate ? `امروز (${d})` : d}
+              </option>
+            ))}
+          </select>
 
-            <div className="space-y-1">
-              <span className="block text-xs text-slate-700 dark:text-slate-300">
-                پرداخت از محل
-              </span>
-              <div className="grid grid-cols-3 gap-1.5">
-                {PAYMENT_METHOD_OPTIONS.map((opt) => {
-                  const active = expMethod === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => setExpMethod(opt.id)}
-                      className={`inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-lg border text-[11px] font-bold transition-colors cursor-pointer ${
-                        active
-                          ? 'bg-emerald-600/20 border-emerald-500 text-emerald-800 dark:text-emerald-200'
-                          : 'bg-white/60 dark:bg-white/5 border-slate-300/75 dark:border-white/10 text-slate-600 dark:text-slate-300'
-                      }`}
-                    >
-                      {opt.id === 'cash' ? (
-                        <Wallet className="w-3 h-3 shrink-0" />
-                      ) : opt.id === 'pos' ? (
-                        <CreditCard className="w-3 h-3 shrink-0" />
-                      ) : (
-                        <ArrowLeftRight className="w-3 h-3 shrink-0" />
-                      )}
-                      <span className="truncate">{opt.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <label className="block">
-              <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
-                توضیحات (اختیاری)
-              </span>
-              <input
-                type="text"
-                maxLength={SCHEMA_LIMITS.DEBTOR_NOTE_MAX}
-                value={expNote}
-                onChange={(e) => setExpNote(e.target.value)}
-                placeholder="یادداشت کوتاه..."
-                className={`w-full ${glassInput} px-3 py-2 text-xs`}
-              />
-            </label>
-
-            {expError ? (
-              <div className="text-xs text-red-700 dark:text-red-400 bg-red-500/15 border border-red-500/30 rounded-xl px-3 py-2">
-                {expError}
-              </div>
-            ) : null}
-
-            <button
-              type="submit"
-              disabled={expSaving}
-              className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-bold transition-all active:scale-95 cursor-pointer disabled:opacity-60"
-            >
-              <Plus className="w-4 h-4" />
-              <span>{expSaving ? 'در حال ثبت...' : 'ثبت هزینه'}</span>
-            </button>
-          </form>
-
-          {/* Expenses list */}
-          <div className={`${glassCard} overflow-hidden`}>
-            <div className="px-4 py-3 border-b border-slate-200/80 dark:border-white/10 flex items-center justify-between text-xs font-bold text-slate-800 dark:text-slate-200">
-              <span>لیست هزینه‌های {period === 'today' ? 'امروز' : 'این ماه'}</span>
-              <span className="font-digits text-slate-500 dark:text-slate-400">
-                {visibleExpenses.length} مورد
-              </span>
-            </div>
-            {visibleExpenses.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
-                هنوز هزینه‌ای برای این بازه ثبت نشده است.
-              </div>
+          <button
+            type="button"
+            onClick={handleCopyReport}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 dark:bg-white/10 dark:hover:bg-white/15 text-white text-xs font-bold transition-colors cursor-pointer"
+          >
+            {copiedReport ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                <span>کپی شد</span>
+              </>
             ) : (
-              <div className="divide-y divide-slate-200/75 dark:divide-white/10 max-h-80 overflow-y-auto">
-                {visibleExpenses.map((ex) => (
-                  <div
-                    key={ex.id}
-                    className="p-3 flex items-center justify-between gap-2 hover:bg-slate-900/[0.03] dark:hover:bg-white/[0.02]"
+              <>
+                <Copy className="w-3.5 h-3.5" />
+                <span>کپی گزارش روز</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {feedback ? (
+        <div className="rounded-xl bg-emerald-500/15 border border-emerald-500/35 px-3 py-2 text-xs font-bold text-emerald-800 dark:text-emerald-200">
+          {feedback}
+        </div>
+      ) : null}
+
+      {/* 4 Station Revenue Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        {STATION_KEYS.map((key) => {
+          const accent = stationColors?.[key] || DEFAULT_STATION_COLORS[key];
+          const isEditing = editingStation === key;
+          const ov = activeOverrideEntry?.devices?.[key];
+          const hasOverride = Boolean(ov && Object.keys(ov).length > 0);
+          const data = effectiveByStation[key];
+          const total = totals.byStation[key];
+          const lastStamp = autoByStation.lastTimestamp[key];
+          const displayTime = ov?.updatedJalaliTime || lastStamp.time || '—';
+          const displayDate = ov?.updatedJalaliDate || lastStamp.date || selectedDate;
+
+          return (
+            <div
+              key={key}
+              style={{
+                borderColor: hexToRgba(accent, 0.45),
+                borderTopColor: accent,
+              }}
+              className="rounded-2xl border border-t-[3px] bg-white/75 dark:bg-[#0d1420]/90 p-3.5 space-y-3 shadow-sm"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span
+                    style={{
+                      backgroundColor: hexToRgba(accent, 0.18),
+                      color: accent,
+                      borderColor: hexToRgba(accent, 0.45),
+                    }}
+                    className="w-9 h-9 rounded-xl border inline-flex items-center justify-center font-digits text-xl font-black shrink-0"
                   >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                        {ex.title}
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-400">
-                        <span>{getExpenseCategoryLabel(ex.category)}</span>
-                        <span>·</span>
-                        <span>{getPaymentMethodLabel(ex.paymentMethod)}</span>
-                        <span>·</span>
-                        <span className="font-digits">
-                          {period === 'month' ? `${ex.jalaliDate} ` : ''}
-                          {ex.jalaliTime.slice(0, 5)}
+                    {key}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <h4 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                        دستگاه {key}
+                      </h4>
+                      {hasOverride ? (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[10px] font-bold">
+                          ویرایش دستی
                         </span>
-                      </div>
-                      {ex.note ? (
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                          {ex.note}
-                        </div>
                       ) : null}
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <span className="font-digits text-xs font-bold text-rose-600 dark:text-rose-400">
-                        -{formatToman(ex.amount)} ت
-                      </span>
+                    <p className="text-[10.5px] text-slate-500 dark:text-slate-400 font-digits">
+                      {displayDate} · ساعت {displayTime}
+                    </p>
+                  </div>
+                </div>
+
+                {onSaveRevenueOverride ? (
+                  isEditing ? (
+                    <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onClick={() => onDeleteExpense(ex.id)}
-                        title="حذف هزینه"
-                        className="p-1 rounded-lg text-slate-500 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
+                        disabled={saving}
+                        onClick={() => handleSaveStationEdit(key)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Save className="w-3 h-3" />
+                        <span>ذخیره</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingStation(null)}
+                        className="p-1 rounded-lg bg-slate-200 dark:bg-white/10 text-slate-700 dark:text-slate-200 cursor-pointer"
+                        title="انصراف"
+                      >
+                        <X className="w-3.5 h-3.5" />
                       </button>
                     </div>
+                  ) : (
+                    <div className="flex items-center gap-1 shrink-0">
+                      {hasOverride ? (
+                        <button
+                          type="button"
+                          onClick={() => handleResetStationOverride(key)}
+                          title="بازگشت به محاسبه خودکار"
+                          className="p-1.5 rounded-lg bg-slate-200/80 dark:bg-white/10 hover:bg-slate-300 dark:hover:bg-white/20 text-slate-600 dark:text-slate-300 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => openEditStation(key)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-200/80 dark:bg-white/10 hover:bg-slate-300 dark:hover:bg-white/20 text-slate-800 dark:text-slate-100 text-[11px] font-bold cursor-pointer"
+                      >
+                        <Edit3 className="w-3 h-3" />
+                        <span>ویرایش دستی</span>
+                      </button>
+                    </div>
+                  )
+                ) : null}
+              </div>
+
+              <div className="space-y-1.5">
+                {FIELD_META.map((field) => (
+                  <div
+                    key={field.key}
+                    className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-100/80 dark:bg-black/35 border border-slate-200/80 dark:border-white/10 text-xs"
+                  >
+                    <span className={`font-semibold truncate ${field.accentClass}`}>
+                      {field.label}
+                    </span>
+                    {isEditing ? (
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={draftFields[field.key]}
+                        onChange={(e) =>
+                          setDraftFields((prev) => ({
+                            ...prev,
+                            [field.key]: toEnglishDigits(e.target.value).replace(/[^\d]/g, ''),
+                          }))
+                        }
+                        className="w-28 bg-white dark:bg-black/60 border border-emerald-500/60 rounded-md px-2 py-0.5 text-left text-xs font-digits font-bold text-slate-900 dark:text-white focus:outline-none"
+                      />
+                    ) : (
+                      <span className="font-digits font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                        {formatToman(data[field.key])}{' '}
+                        <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                          تومان
+                        </span>
+                      </span>
+                    )}
                   </div>
                 ))}
               </div>
-            )}
-          </div>
-        </div>
 
-        {/* Shift Closing Column */}
-        <div className="lg:col-span-7 space-y-4">
-          <form onSubmit={handleCloseShift} className={`${glassCard} p-4 sm:p-5 space-y-4`}>
-            <div className="flex items-center justify-between border-b border-slate-200/80 dark:border-white/10 pb-2.5">
-              <h3 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white inline-flex items-center gap-2">
-                <ClipboardCheck className="w-4 h-4 text-emerald-500" />
-                <span>بستن صندوق و تحویل شیفت</span>
-              </h3>
-              <span className="font-digits text-[11px] text-slate-500 dark:text-slate-400">
-                {nowStamp.jalaliDate} · {nowStamp.jalaliTime.slice(0, 5)}
+              <div
+                style={{ backgroundColor: hexToRgba(accent, 0.12), borderColor: hexToRgba(accent, 0.3) }}
+                className="flex items-center justify-between px-3 py-2 rounded-xl border text-xs font-extrabold"
+              >
+                <span className="text-slate-800 dark:text-slate-100">
+                  مجموع کارکرد دستگاه {key}:
+                </span>
+                <span style={{ color: accent }} className="font-digits text-sm font-black">
+                  {isEditing
+                    ? formatToman(
+                        FIELD_META.reduce((s, f) => s + parseMoney(draftFields[f.key]), 0),
+                      )
+                    : formatToman(total)}{' '}
+                  تومان
+                </span>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Grand Totals & Editable Daily Profit */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+        <div className="rounded-2xl border border-emerald-500/40 bg-emerald-500/10 dark:bg-emerald-950/30 p-4 flex flex-col justify-between gap-2">
+          <span className="text-xs font-bold text-emerald-800 dark:text-emerald-200">
+            مجموع کل کارکرد همه دستگاه‌ها ({selectedDate})
+          </span>
+          <div className="text-2xl font-digits font-black text-emerald-700 dark:text-emerald-300">
+            {formatToman(totals.allStationsTotal)}{' '}
+            <span className="text-xs font-semibold">تومان</span>
+          </div>
+          {autoByStation.standaloneTotal > 0 ? (
+            <div className="text-[11px] text-slate-600 dark:text-slate-300">
+              بوفه / کافی‌شاپ مستقل (خارج از دستگاه):{' '}
+              <span className="font-digits font-bold">
+                {formatToman(autoByStation.standaloneTotal)} تومان
               </span>
             </div>
+          ) : null}
+        </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="block">
-                <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
-                  نام اپراتور / تحویل‌دهنده
-                </span>
-                <input
-                  type="text"
-                  required
-                  maxLength={SCHEMA_LIMITS.OPERATOR_NAME_MAX}
-                  value={operatorName}
-                  onChange={(e) => setOperatorName(e.target.value)}
-                  className={`w-full ${glassInput} px-3 py-2 text-xs`}
-                />
-              </label>
-
-              <div className="space-y-1">
-                <span className="block text-xs text-slate-700 dark:text-slate-300">
-                  عنوان شیفت
-                </span>
-                <input
-                  type="text"
-                  required
-                  maxLength={SCHEMA_LIMITS.SHIFT_LABEL_MAX}
-                  value={shiftLabel}
-                  onChange={(e) => setShiftLabel(e.target.value)}
-                  className={`w-full ${glassInput} px-3 py-2 text-xs`}
-                />
-                <div className="flex flex-wrap gap-1 pt-0.5">
-                  {SHIFT_PRESETS.map((preset) => (
-                    <button
-                      key={preset}
-                      type="button"
-                      onClick={() => setShiftLabel(preset)}
-                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold border cursor-pointer ${
-                        shiftLabel === preset
-                          ? 'bg-emerald-600/20 border-emerald-500 text-emerald-800 dark:text-emerald-200'
-                          : 'bg-white/50 dark:bg-white/5 border-slate-300/70 dark:border-white/10 text-slate-600 dark:text-slate-400'
-                      }`}
-                    >
-                      {preset}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            <div className="rounded-xl bg-slate-100/80 dark:bg-black/35 border border-slate-300/70 dark:border-white/10 p-3 grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
-              <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">درآمد نقدی امروز</div>
-                <div className="font-digits font-bold text-slate-900 dark:text-white mt-0.5">
-                  {formatToman(todayStats.cashIncome)} ت
-                </div>
-              </div>
-              <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">درآمد پوز کارت</div>
-                <div className="font-digits font-bold text-slate-900 dark:text-white mt-0.5">
-                  {formatToman(todayStats.posIncome)} ت
-                </div>
-              </div>
-              <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">کارت به کارت</div>
-                <div className="font-digits font-bold text-slate-900 dark:text-white mt-0.5">
-                  {formatToman(todayStats.cardToCardIncome)} ت
-                </div>
-              </div>
-              <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">هزینه نقدی امروز</div>
-                <div className="font-digits font-bold text-rose-600 dark:text-rose-400 mt-0.5">
-                  -{formatToman(todayStats.cashExpenses)} ت
-                </div>
-              </div>
-              <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">تعداد تراکنش امروز</div>
-                <div className="font-digits font-bold text-slate-900 dark:text-white mt-0.5">
-                  {todayStats.transactionsCount}
-                </div>
-              </div>
-              <div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">موجودی مورد انتظار</div>
-                <div className="font-digits font-bold text-amber-600 dark:text-amber-400 mt-0.5">
-                  {formatSignedToman(expectedCashInDrawer)} ت
-                </div>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <label className="block">
-                <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
-                  تنخواه اول شیفت (تومان)
-                </span>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={openingCash}
-                  onChange={(e) => handleOpeningCashChange(e.target.value)}
-                  className={`w-full ${glassInput} px-3 py-2 text-xs font-digits font-bold`}
-                />
-              </label>
-
-              <div className="space-y-1">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="text-slate-700 dark:text-slate-300">
-                    نقدی شمارش‌شده صندوق (تومان)
-                  </span>
+        <div className="rounded-2xl border border-sky-500/40 bg-sky-500/10 dark:bg-sky-950/30 p-4 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-bold text-sky-800 dark:text-sky-200">
+              مجموع سود امروز مغازه
+              {totals.hasProfitOverride ? ' (ویرایش دستی)' : ''}
+            </span>
+            {onSaveRevenueOverride && !editingProfit ? (
+              <div className="flex items-center gap-1">
+                {totals.hasProfitOverride ? (
                   <button
                     type="button"
-                    onClick={() => setCountedCash(String(Math.max(0, expectedCashInDrawer)))}
-                    className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 hover:underline cursor-pointer"
+                    onClick={handleResetProfitOverride}
+                    title="بازگشت به محاسبه خودکار"
+                    className="p-1 rounded-lg bg-white/60 dark:bg-white/10 text-slate-600 dark:text-slate-300 cursor-pointer"
                   >
-                    برابر مورد انتظار
+                    <RotateCcw className="w-3.5 h-3.5" />
                   </button>
-                </div>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  required
-                  value={countedCash}
-                  onChange={(e) =>
-                    setCountedCash(toEnglishDigits(e.target.value).replace(/[^\d]/g, ''))
-                  }
-                  placeholder={String(Math.max(0, expectedCashInDrawer))}
-                  className={`w-full ${glassInput} px-3 py-2 text-sm font-digits font-bold text-emerald-700 dark:text-emerald-300`}
-                />
-              </div>
-            </div>
-
-            {hasCountedInput ? (
-              <div
-                className={`rounded-xl border px-3.5 py-2.5 flex items-center justify-between text-xs font-bold ${
-                  cashDifference === 0
-                    ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-800 dark:text-emerald-200'
-                    : cashDifference > 0
-                      ? 'bg-sky-500/15 border-sky-500/40 text-sky-800 dark:text-sky-200'
-                      : 'bg-rose-500/15 border-rose-500/40 text-rose-800 dark:text-rose-200'
-                }`}
-              >
-                <span>
-                  {cashDifference === 0
-                    ? 'تراز صندوق کامل است'
-                    : cashDifference > 0
-                      ? 'اضافی صندوق:'
-                      : 'کسری صندوق:'}
-                </span>
-                <span className="font-digits text-sm">
-                  {formatSignedToman(cashDifference, true)} تومان
-                </span>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftProfit(String(totals.effectiveProfit));
+                    setEditingProfit(true);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold cursor-pointer"
+                >
+                  <Edit3 className="w-3 h-3" />
+                  <span>ویرایش دستی</span>
+                </button>
               </div>
             ) : null}
+          </div>
 
-            <label className="block">
-              <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
-                توضیحات تحویل شیفت (اختیاری)
-              </span>
+          {editingProfit ? (
+            <div className="flex items-center gap-2">
               <input
                 type="text"
-                maxLength={SCHEMA_LIMITS.ALERT_DETAILS_MAX}
-                value={shiftNote}
-                onChange={(e) => setShiftNote(e.target.value)}
-                placeholder="نکته برای شیفت بعدی یا توضیح اختلاف صندوق..."
-                className={`w-full ${glassInput} px-3 py-2 text-xs`}
+                inputMode="text"
+                value={draftProfit}
+                onChange={(e) => setDraftProfit(e.target.value)}
+                placeholder="مبلغ سود به تومان"
+                className="flex-1 min-w-0 bg-white dark:bg-black/60 border border-sky-500 rounded-xl px-3 py-1.5 text-sm font-digits font-bold text-slate-900 dark:text-white focus:outline-none"
               />
-            </label>
-
-            {shiftError ? (
-              <div className="text-xs text-red-700 dark:text-red-400 bg-red-500/15 border border-red-500/30 rounded-xl px-3 py-2">
-                {shiftError}
-              </div>
-            ) : null}
-
-            <button
-              type="submit"
-              disabled={shiftSaving}
-              className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold transition-all active:scale-95 cursor-pointer disabled:opacity-60"
-            >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>{shiftSaving ? 'در حال ثبت...' : 'ثبت بستن صندوق و تحویل شیفت'}</span>
-            </button>
-          </form>
-
-          {/* Shift Closings History */}
-          <div className={`${glassCard} overflow-hidden`}>
-            <div className="px-4 py-3 border-b border-slate-200/80 dark:border-white/10 flex items-center justify-between text-xs font-bold text-slate-800 dark:text-slate-200">
-              <span>تاریخچه تحویل شیفت (غیرقابل ویرایش)</span>
-              <span className="font-digits text-slate-500 dark:text-slate-400">
-                {shiftClosings.length} گزارش
-              </span>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleSaveProfitEdit}
+                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+              >
+                ذخیره
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingProfit(false)}
+                className="p-1.5 rounded-xl bg-slate-200 dark:bg-white/10 text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
-            {shiftClosings.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
-                هنوز هیچ گزارشی برای بستن صندوق ثبت نشده است.
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-200/75 dark:divide-white/10 max-h-96 overflow-y-auto">
-                {[...shiftClosings]
-                  .sort((a, b) => b.createdAtMs - a.createdAtMs)
-                  .map((s) => (
-                    <div key={s.id} className="p-3.5 space-y-2 text-xs">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                          <span className="font-bold text-slate-900 dark:text-white">
-                            {s.shiftLabel}
-                          </span>
-                          <span className="text-slate-400">·</span>
-                          <span className="text-slate-700 dark:text-slate-300">{s.operatorName}</span>
-                          <span className="text-slate-400">·</span>
-                          <span className="font-digits text-[11px] text-slate-500 dark:text-slate-400">
-                            {s.jalaliDate} — {s.jalaliTime.slice(0, 5)}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className={`px-2 py-0.5 rounded-md text-[11px] font-bold font-digits ${
-                              s.cashDifference === 0
-                                ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                : s.cashDifference > 0
-                                  ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
-                                  : 'bg-rose-500/15 text-rose-700 dark:text-rose-300'
-                            }`}
-                          >
-                            {s.cashDifference === 0
-                              ? 'تراز'
-                              : s.cashDifference > 0
-                                ? `اضافی ${formatSignedToman(s.cashDifference, true)}`
-                                : `کسری ${formatSignedToman(s.cashDifference)}`}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => handleCopyShiftSummary(s)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-200/80 dark:bg-white/10 hover:bg-slate-300 dark:hover:bg-white/15 text-[11px] font-semibold text-slate-800 dark:text-slate-200 cursor-pointer"
-                          >
-                            {copiedShiftId === s.id ? (
-                              <Check className="w-3 h-3 text-emerald-500" />
-                            ) : (
-                              <Copy className="w-3 h-3" />
-                            )}
-                            <span>{copiedShiftId === s.id ? 'کپی شد' : 'کپی'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => onDeleteShiftClosing(s.id)}
-                            title="حذف گزارش شیفت"
-                            className="p-1 rounded-lg text-slate-500 hover:text-red-500 hover:bg-red-500/10 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] font-digits text-slate-600 dark:text-slate-400">
-                        <span>درآمد: {formatToman(s.totalIncome)} ت</span>
-                        <span>هزینه: {formatToman(s.totalExpenses)} ت</span>
-                        <span className="font-semibold text-slate-800 dark:text-slate-200">
-                          سود خالص: {formatSignedToman(s.netProfit)} ت
-                        </span>
-                        <span>مورد انتظار: {formatSignedToman(s.expectedCashInDrawer)} ت</span>
-                        <span>شمارش‌شده: {formatToman(s.countedCash)} ت</span>
-                      </div>
-                      {s.note ? (
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                          توضیح: {s.note}
-                        </div>
-                      ) : null}
-                    </div>
-                  ))}
-              </div>
-            )}
+          ) : (
+            <div className="text-2xl font-digits font-black text-sky-700 dark:text-sky-300">
+              {formatToman(totals.effectiveProfit)}{' '}
+              <span className="text-xs font-semibold">تومان</span>
+            </div>
+          )}
+          <div className="text-[11px] text-slate-600 dark:text-slate-300">
+            محاسبه خودکار (کارکرد + بوفه − هزینه روزانه ۴ دستگاه):{' '}
+            <span className="font-digits font-bold">
+              {formatToman(totals.autoProfit)} تومان
+            </span>
           </div>
         </div>
+      </div>
+
+      {/* Timestamped Records for Selected Jalali Date */}
+      <div className="rounded-2xl border border-slate-300/70 dark:border-white/10 bg-slate-100/60 dark:bg-black/25 p-3.5 space-y-2.5">
+        <div className="flex items-center justify-between">
+          <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200">
+            ریز تراکنش‌های ثبت‌شده در {selectedDate}
+          </h4>
+          <span className="text-[11px] text-slate-500 dark:text-slate-400 font-digits">
+            {sortedDayTxs.length} تراکنش · {dateDebtors.length} بدهکاری
+          </span>
+        </div>
+
+        {sortedDayTxs.length === 0 && dateDebtors.length === 0 ? (
+          <p className="text-xs text-slate-500 dark:text-slate-400 text-center py-4">
+            هنوز تراکنش یا بدهکاری برای تاریخ {selectedDate} ثبت نشده است.
+          </p>
+        ) : (
+          <div className="max-h-60 overflow-y-auto space-y-1.5 pr-0.5">
+            {sortedDayTxs.map((tx) => (
+              <div
+                key={tx.id}
+                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-white/80 dark:bg-white/[0.04] border border-slate-200/80 dark:border-white/10 text-[11px]"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-white/10 font-bold text-slate-800 dark:text-slate-200 shrink-0">
+                    {tx.stationNumber === 0 ? 'بوفه' : `دستگاه ${tx.stationNumber}`}
+                  </span>
+                  <span className="font-semibold text-slate-700 dark:text-slate-300 shrink-0">
+                    {getPaymentMethodLabel(tx.paymentMethod)}
+                  </span>
+                  {tx.note ? (
+                    <span className="text-slate-500 dark:text-slate-400 truncate max-w-[240px]">
+                      {tx.note}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-digits text-slate-500 dark:text-slate-400">
+                    {tx.jalaliDate} · {tx.jalaliTime}
+                  </span>
+                  <span className="font-digits font-bold text-emerald-700 dark:text-emerald-300">
+                    {formatToman(tx.amount)} ت
+                  </span>
+                </div>
+              </div>
+            ))}
+            {dateDebtors.map((d) => (
+              <div
+                key={`debt_${d.id}`}
+                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-rose-500/10 border border-rose-500/25 text-[11px]"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="px-1.5 py-0.5 rounded bg-rose-500/20 font-bold text-rose-700 dark:text-rose-200 shrink-0">
+                    {d.stationNumber === 0 ? 'متفرقه' : `دستگاه ${d.stationNumber}`}
+                  </span>
+                  <span className="font-semibold text-rose-700 dark:text-rose-200 shrink-0">
+                    بدهکاری: {d.firstName} {d.lastName}
+                  </span>
+                  {d.note ? (
+                    <span className="text-slate-500 dark:text-slate-400 truncate max-w-[220px]">
+                      {d.note}
+                    </span>
+                  ) : null}
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-digits text-slate-500 dark:text-slate-400">
+                    {d.jalaliDate} · {d.jalaliTime}
+                  </span>
+                  <span className="font-digits font-bold text-rose-700 dark:text-rose-300">
+                    {formatToman(d.originalAmount)} ت
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

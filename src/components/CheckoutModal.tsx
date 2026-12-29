@@ -44,7 +44,7 @@ import { getHourlyRate } from './ConsoleCard';
 
 export interface CheckoutRequest {
   station: StationState;
-  method: PaymentMethod | 'debt';
+  method: PaymentMethod | 'debt' | 'pos_debt';
   liveAmount: number;
   elapsedSeconds: number;
   coAmount?: number;
@@ -136,6 +136,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const [selectedCardId, setSelectedCardId] = useState<string>('');
   const [roundToFullHour, setRoundToFullHour] = useState<boolean>(false);
   const [manualAdjAmount, setManualAdjAmount] = useState<number>(0);
+  const [customAdjInput, setCustomAdjInput] = useState<string>('');
+  const [customAdjSign, setCustomAdjSign] = useState<1 | -1>(1);
   const [posMessage, setPosMessage] = useState<string>('');
   const [posLoading, setPosLoading] = useState<boolean>(false);
   const [note, setNote] = useState<string>('');
@@ -173,11 +175,13 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   useEffect(() => {
     if (!request) return;
     setSelectedMethod(
-      request.method === 'pos' || request.method === 'card_to_card'
-        ? request.method
+      request.method === 'pos' || request.method === 'card_to_card' || request.method === 'pos_debt'
+        ? request.method === 'pos_debt'
+          ? 'pos'
+          : request.method
         : 'cash',
     );
-    setIsSplit(false);
+    setIsSplit(request.method === 'pos_debt');
     setSplitCash('0');
     setSplitPos('0');
     setSplitCard('0');
@@ -221,23 +225,36 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       ? Math.max(0, Math.min(100, Math.round(matched.defaultDiscountPercent || 0)))
       : 0;
 
+    const initialStationAdj = Math.round(Number(request.station.manualAdjustment) || 0);
     setRoundToFullHour(false);
-    setManualAdjAmount(0);
+    setManualAdjAmount(initialStationAdj);
+    setCustomAdjInput('');
+    setCustomAdjSign(1);
     const cards = settings.bankCards || [];
     setSelectedCardId(request.station.prepaidCardId || cards[0]?.id || '');
 
     setRedeemFreeHour(false);
+    let initialNet = Math.max(0, subtotal - prepaidAmt + initialStationAdj);
     if (vipPct > 0) {
       setDiscountType('percent');
       setDiscountInput(String(vipPct));
       setShowDiscount(true);
       const vipDiscount = Math.round((subtotal * vipPct) / 100);
-      setFinalAmount(String(Math.max(0, subtotal - vipDiscount - prepaidAmt)));
+      initialNet = Math.max(0, subtotal - vipDiscount - prepaidAmt + initialStationAdj);
+      setFinalAmount(String(initialNet));
     } else {
       setDiscountType('amount');
       setDiscountInput('');
       setShowDiscount(hasFreeHour);
-      setFinalAmount(String(Math.max(0, subtotal - prepaidAmt)));
+      setFinalAmount(String(initialNet));
+    }
+
+    if (request.method === 'pos_debt') {
+      const halfPos = Math.floor(initialNet / 2);
+      setSplitCash('0');
+      setSplitCard('0');
+      setSplitPos(String(halfPos));
+      setSplitDebt(String(Math.max(0, initialNet - halfPos)));
     }
 
     setSaveNewCustomer(false);
@@ -327,7 +344,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     buffetAmt > 0 ||
     extraAmt > 0 ||
     prepaidAmt > 0 ||
-    manualAdjAmount > 0 ||
+    manualAdjAmount !== 0 ||
     roundToFullHour;
 
   const freeHoursAvailable = matchedCustomer
@@ -415,8 +432,10 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     if (roundToFullHour && isInHourRoundingWindow) {
       tags.push('رند زمان به ۱ ساعت');
     }
-    if (manualAdjAmount > 0) {
-      tags.push(`گرد/افزایش دستی: +${formatToman(manualAdjAmount)} ت`);
+    if (manualAdjAmount !== 0) {
+      tags.push(
+        `تعدیل دستی: ${manualAdjAmount > 0 ? '+' : '−'}${formatToman(Math.abs(manualAdjAmount))} ت`,
+      );
     }
     const merged = [baseNote.trim(), ...tags].filter(Boolean).join(' | ');
     return merged.slice(0, SCHEMA_LIMITS.TX_NOTE_MAX);
@@ -457,8 +476,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
       prepaidAmt > 0
         ? `پیش‌پرداخت ثبت‌شده قبل شروع: -${formatToman(prepaidAmt)} تومان`
         : '',
-      manualAdjAmount > 0
-        ? `تعدیل / گرد کردن دستی: +${formatToman(manualAdjAmount)} تومان`
+      manualAdjAmount !== 0
+        ? `تعدیل / گرد کردن دستی: ${manualAdjAmount > 0 ? '+' : '−'}${formatToman(Math.abs(manualAdjAmount))} تومان`
         : '',
       isDebt
         ? 'روش تسویه: ثبت در دفتر بدهکاران'
@@ -536,8 +555,18 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     }
   };
 
-  const applyMixedPreset = (secondLeg: 'pos' | 'card') => {
+  const applyMixedPreset = (secondLeg: 'pos' | 'card' | 'pos_debt') => {
     setErrorMsg('');
+    if (secondLeg === 'pos_debt') {
+      const halfPos = Math.floor(parsedAmount / 2);
+      const remainder = Math.max(0, parsedAmount - halfPos);
+      setSplitCash('0');
+      setSplitCard('0');
+      setSplitPos(String(halfPos));
+      setSplitDebt(String(remainder));
+      setIsSplit(true);
+      return;
+    }
     const halfCash = Math.floor(parsedAmount / 2);
     const remainder = Math.max(0, parsedAmount - halfCash);
     setSplitCash(String(halfCash));
@@ -985,10 +1014,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                   <button
                     type="button"
                     onClick={handleToggleSplit}
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[11px] font-bold transition-colors cursor-pointer ${
+                    style={
                       splitEnabled
-                        ? 'bg-emerald-600/20 border-emerald-500 text-emerald-800 dark:text-emerald-200'
-                        : 'bg-slate-100/80 dark:bg-white/5 border-slate-300/75 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                        ? ({ '--chip-glow': 'rgba(16, 185, 129, 0.55)' } as React.CSSProperties)
+                        : undefined
+                    }
+                    className={`pay-chip inline-flex items-center gap-1 px-2.5 py-1 border text-[11px] font-bold cursor-pointer ${
+                      splitEnabled
+                        ? 'pay-chip-active bg-emerald-600/20 border-emerald-500 text-emerald-800 dark:text-emerald-200'
+                        : 'bg-slate-100/80 dark:bg-white/5 border-slate-300/75 dark:border-white/12 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                     }`}
                   >
                     <Split className="w-3 h-3" />
@@ -998,20 +1032,27 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </div>
 
               {onConfirmSplitPayment ? (
-                <div className="grid grid-cols-2 gap-1.5">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
                   <button
                     type="button"
                     onClick={() => applyMixedPreset('pos')}
-                    className="py-1.5 px-2 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 border border-sky-500/30 text-[11px] font-bold text-sky-800 dark:text-sky-200 transition-colors cursor-pointer truncate"
+                    className="pay-chip py-1.5 px-2.5 bg-sky-500/12 hover:bg-sky-500/22 border border-sky-500/35 text-[10.5px] font-bold text-sky-800 dark:text-sky-200 cursor-pointer truncate"
                   >
-                    نصف نقد + نصف پوز کارت
+                    نصف نقد + نصف پوز
                   </button>
                   <button
                     type="button"
                     onClick={() => applyMixedPreset('card')}
-                    className="py-1.5 px-2 rounded-lg bg-violet-500/10 hover:bg-violet-500/20 border border-violet-500/30 text-[11px] font-bold text-violet-800 dark:text-violet-200 transition-colors cursor-pointer truncate"
+                    className="pay-chip py-1.5 px-2.5 bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/35 text-[10.5px] font-bold text-violet-800 dark:text-violet-200 cursor-pointer truncate"
                   >
-                    نصف نقد + نصف کارت به کارت
+                    نصف نقد + نصف کارت
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyMixedPreset('pos_debt')}
+                    className="pay-chip py-1.5 px-2.5 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[10.5px] font-bold text-amber-800 dark:text-amber-200 cursor-pointer truncate"
+                  >
+                    پوز کارت + بدهکار
                   </button>
                 </div>
               ) : null}
@@ -1030,10 +1071,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                           setSelectedMethod(opt.id);
                           setPosMessage('');
                         }}
-                        className={`min-w-0 inline-flex items-center justify-center gap-1.5 py-2.5 px-2 rounded-xl border text-xs font-bold transition-all active:scale-95 cursor-pointer ${
+                        style={
                           isActive
-                            ? 'bg-emerald-600/20 dark:bg-emerald-500/20 border-emerald-600 dark:border-emerald-400 text-emerald-800 dark:text-emerald-200 ring-1 ring-emerald-500/40 shadow-sm'
-                            : 'bg-slate-100/80 dark:bg-white/5 border-slate-300/80 dark:border-white/10 text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
+                            ? ({ '--chip-glow': 'rgba(16, 185, 129, 0.58)' } as React.CSSProperties)
+                            : undefined
+                        }
+                        className={`pay-chip min-w-0 inline-flex items-center justify-center gap-1.5 py-2.5 px-2.5 border text-xs font-bold cursor-pointer ${
+                          isActive
+                            ? 'pay-chip-active bg-emerald-600/20 dark:bg-emerald-500/22 border-emerald-600 dark:border-emerald-400 text-emerald-800 dark:text-emerald-100 ring-1 ring-emerald-500/40'
+                            : 'bg-slate-100/80 dark:bg-white/5 border-slate-300/80 dark:border-white/12 text-slate-700 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-white/10'
                         }`}
                       >
                         {renderMethodIcon(opt.id, 'w-3.5 h-3.5 shrink-0')}
@@ -1096,9 +1142,18 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
                           type="text"
                           inputMode="numeric"
                           value={field.value}
-                          onChange={(e) =>
-                            field.setter(toEnglishDigits(e.target.value).replace(/[^\d]/g, ''))
-                          }
+                          onChange={(e) => {
+                            const cleaned = toEnglishDigits(e.target.value).replace(/[^\d]/g, '');
+                            field.setter(cleaned);
+                            const v = parseMoney(cleaned);
+                            if (cashLeg === 0 && cardLeg === 0) {
+                              if (field.key === 'pos') {
+                                setSplitDebt(String(Math.max(0, parsedAmount - v)));
+                              } else if (field.key === 'debt') {
+                                setSplitPos(String(Math.max(0, parsedAmount - v)));
+                              }
+                            }
+                          }}
                           className="w-full bg-white dark:bg-black/50 border border-slate-300 dark:border-white/15 rounded-lg px-2.5 py-1.5 text-xs font-digits font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
                         />
                       </div>
@@ -1147,110 +1202,132 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
               </span>
             </label>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  const step = settings.roundingStep || 5000;
-                  const next =
-                    parsedAmount % step === 0
-                      ? Math.max(0, parsedAmount - step)
-                      : Math.floor(parsedAmount / step) * step;
-                  setFinalAmount(String(next));
-                }}
-                className="py-1.5 px-2 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/10 text-[11px] font-medium text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
-              >
-                گرد پایین (<span className="font-digits">{formatToman(settings.roundingStep || 5000)}</span>)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const step = settings.roundingStep || 5000;
-                  const next =
-                    parsedAmount % step === 0
-                      ? parsedAmount + step
-                      : Math.ceil(parsedAmount / step) * step;
-                  setFinalAmount(String(Math.min(SCHEMA_LIMITS.MAX_AMOUNT, next)));
-                }}
-                className="py-1.5 px-2 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/10 text-[11px] font-medium text-slate-700 dark:text-slate-200 transition-colors cursor-pointer"
-              >
-                گرد بالا (<span className="font-digits">{formatToman(settings.roundingStep || 5000)}</span>)
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const next =
-                    parsedAmount % 1000 === 0
-                      ? Math.max(0, parsedAmount - 1000)
-                      : Math.floor(parsedAmount / 1000) * 1000;
-                  setFinalAmount(String(next));
-                }}
-                className="py-1.5 px-2 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/10 text-[11px] font-medium text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
-              >
-                گرد پایین <span className="font-digits">1,000</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  const next =
-                    parsedAmount % 1000 === 0
-                      ? parsedAmount + 1000
-                      : Math.ceil(parsedAmount / 1000) * 1000;
-                  setFinalAmount(String(Math.min(SCHEMA_LIMITS.MAX_AMOUNT, next)));
-                }}
-                className="py-1.5 px-2 rounded-lg bg-slate-100 dark:bg-white/5 hover:bg-slate-200 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/10 text-[11px] font-medium text-slate-600 dark:text-slate-300 transition-colors cursor-pointer"
-              >
-                گرد بالا <span className="font-digits">1,000</span>
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setManualAdjAmount((prev) => prev + 20000);
-                  setFinalAmount(
-                    String(Math.min(SCHEMA_LIMITS.MAX_AMOUNT, parsedAmount + 20000)),
-                  );
-                }}
-                className="py-1.5 px-2 rounded-lg bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/35 text-[11px] font-bold text-violet-800 dark:text-violet-200 transition-colors cursor-pointer font-digits"
-              >
-                +۲۰,۰۰۰ تومان
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setManualAdjAmount((prev) => prev + 30000);
-                  setFinalAmount(
-                    String(Math.min(SCHEMA_LIMITS.MAX_AMOUNT, parsedAmount + 30000)),
-                  );
-                }}
-                className="py-1.5 px-2 rounded-lg bg-violet-500/12 hover:bg-violet-500/22 border border-violet-500/35 text-[11px] font-bold text-violet-800 dark:text-violet-200 transition-colors cursor-pointer font-digits"
-              >
-                +۳۰,۰۰۰ تومان
-              </button>
-            </div>
-            {manualAdjAmount > 0 ? (
-              <div className="flex items-center justify-between text-[11px] text-violet-700 dark:text-violet-300 bg-violet-500/10 border border-violet-500/25 rounded-lg px-2.5 py-1">
-                <span>
-                  افزایش دستی اعمال‌شده:{' '}
-                  <span className="font-digits font-bold">
-                    +{formatToman(manualAdjAmount)} تومان
-                  </span>
+            {/* Unlimited Free-form Add / Subtract Adjustment */}
+            <div className="rounded-xl bg-slate-100/80 dark:bg-white/[0.04] border border-slate-300/75 dark:border-white/10 p-2.5 space-y-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-semibold text-slate-700 dark:text-slate-200">
+                  گرد کردن / افزودن یا کسر دستی (بدون محدودیت):
                 </span>
+                <div className="inline-flex items-center gap-1 rounded-lg bg-slate-200/80 dark:bg-black/40 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setCustomAdjSign(1)}
+                    className={`px-2 py-0.5 rounded text-[11px] font-bold transition-colors cursor-pointer ${
+                      customAdjSign === 1
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    + افزودن
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCustomAdjSign(-1)}
+                    className={`px-2 py-0.5 rounded text-[11px] font-bold transition-colors cursor-pointer ${
+                      customAdjSign === -1
+                        ? 'bg-rose-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    − کسر
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  placeholder="مبلغ دلخواه به تومان (مثلاً 3500 یا 15000)"
+                  value={customAdjInput}
+                  onChange={(e) =>
+                    setCustomAdjInput(toEnglishDigits(e.target.value).replace(/[^\d]/g, ''))
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const delta = parseMoney(customAdjInput) * customAdjSign;
+                      if (delta !== 0) {
+                        const nextFinal = Math.max(
+                          0,
+                          Math.min(SCHEMA_LIMITS.MAX_AMOUNT, parsedAmount + delta),
+                        );
+                        setManualAdjAmount((prev) => prev + delta);
+                        setFinalAmount(String(nextFinal));
+                        if (isSplit && cashLeg === 0 && cardLeg === 0) {
+                          const halfPos = Math.floor(nextFinal / 2);
+                          setSplitPos(String(halfPos));
+                          setSplitDebt(String(Math.max(0, nextFinal - halfPos)));
+                        }
+                        setCustomAdjInput('');
+                      }
+                    }
+                  }}
+                  className="flex-1 min-w-0 bg-white dark:bg-black/45 border border-slate-300 dark:border-white/15 rounded-lg px-2.5 py-1.5 text-xs font-digits font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                />
                 <button
                   type="button"
+                  disabled={parseMoney(customAdjInput) <= 0}
                   onClick={() => {
-                    const prevAdj = manualAdjAmount;
-                    setManualAdjAmount(0);
-                    setFinalAmount(String(Math.max(0, parsedAmount - prevAdj)));
+                    const delta = parseMoney(customAdjInput) * customAdjSign;
+                    if (delta !== 0) {
+                      const nextFinal = Math.max(
+                        0,
+                        Math.min(SCHEMA_LIMITS.MAX_AMOUNT, parsedAmount + delta),
+                      );
+                      setManualAdjAmount((prev) => prev + delta);
+                      setFinalAmount(String(nextFinal));
+                      if (isSplit && cashLeg === 0 && cardLeg === 0) {
+                        const halfPos = Math.floor(nextFinal / 2);
+                        setSplitPos(String(halfPos));
+                        setSplitDebt(String(Math.max(0, nextFinal - halfPos)));
+                      }
+                      setCustomAdjInput('');
+                    }
                   }}
-                  className="font-bold underline cursor-pointer"
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold text-white transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                    customAdjSign === 1
+                      ? 'bg-emerald-600 hover:bg-emerald-500'
+                      : 'bg-rose-600 hover:bg-rose-500'
+                  }`}
                 >
-                  حذف
+                  اعمال
                 </button>
               </div>
-            ) : null}
+              {manualAdjAmount !== 0 ? (
+                <div
+                  className={`flex items-center justify-between text-[11px] rounded-lg px-2.5 py-1 border ${
+                    manualAdjAmount > 0
+                      ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-500/10 border-emerald-500/25'
+                      : 'text-rose-700 dark:text-rose-300 bg-rose-500/10 border-rose-500/25'
+                  }`}
+                >
+                  <span>
+                    تعدیل دستی اعمال‌شده:{' '}
+                    <span className="font-digits font-bold">
+                      {manualAdjAmount > 0 ? '+' : '−'}
+                      {formatToman(Math.abs(manualAdjAmount))} تومان
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const prevAdj = manualAdjAmount;
+                      const nextFinal = Math.max(0, parsedAmount - prevAdj);
+                      setManualAdjAmount(0);
+                      setFinalAmount(String(nextFinal));
+                      if (isSplit && cashLeg === 0 && cardLeg === 0) {
+                        const halfPos = Math.floor(nextFinal / 2);
+                        setSplitPos(String(halfPos));
+                        setSplitDebt(String(Math.max(0, nextFinal - halfPos)));
+                      }
+                    }}
+                    className="font-bold underline cursor-pointer"
+                  >
+                    بازنشانی
+                  </button>
+                </div>
+              ) : null}
+            </div>
           </div>
 
           {/* POS Terminal Bridge Action */}

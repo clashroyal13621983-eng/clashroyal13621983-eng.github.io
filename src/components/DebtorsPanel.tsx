@@ -21,7 +21,9 @@ import type {
   BankCardConfig,
   DebtorRecord,
   PaymentMethod,
+  ShopSettings,
 } from '../types/gamenet';
+import { DebtorSyncCard } from './DebtorSyncCard';
 import {
   PAYMENT_METHOD_OPTIONS,
   SCHEMA_LIMITS,
@@ -45,6 +47,9 @@ import {
 interface DebtorsPanelProps {
   debtors: DebtorRecord[];
   bankCards?: BankCardConfig[];
+  settings?: ShopSettings;
+  onImportDebtors?: (debtors: DebtorRecord[]) => Promise<void> | void;
+  onOpenSyncSettings?: () => void;
   onAddDebtor: (params: {
     firstName: string;
     lastName: string;
@@ -80,6 +85,9 @@ interface DebtorsPanelProps {
 export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
   debtors,
   bankCards = [],
+  settings,
+  onImportDebtors,
+  onOpenSyncSettings,
   onAddDebtor,
   onEditDebtor,
   onSettleDebtor,
@@ -210,6 +218,15 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Compact Debtor Software Sync Bar (Webhook + JSON) */}
+      <DebtorSyncCard
+        compact
+        debtors={debtors}
+        settings={settings}
+        onImportDebtors={onImportDebtors}
+        onOpenSettings={onOpenSyncSettings}
+      />
 
       {/* Main Split: New Debtor Form + Ledger Table */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

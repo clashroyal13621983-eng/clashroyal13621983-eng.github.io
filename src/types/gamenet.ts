@@ -743,6 +743,9 @@ export interface CoffeeOrderRecord {
   createdAtMs: number;
 }
 
+export type VoiceGender = 'male' | 'female';
+export type VoiceRepeatMode = 'once' | 'alarm';
+
 export interface ShopSettings {
   rate2Controllers: number;
   rate3Controllers: number;
@@ -752,6 +755,9 @@ export interface ShopSettings {
   posEndpoint: string;
   soundEnabled: boolean;
   voiceAlertsEnabled?: boolean;
+  voiceGender?: VoiceGender;
+  voiceName?: string;
+  voiceRepeatMode?: VoiceRepeatMode;
   themeColor: string;
   surfaceTheme: SurfaceThemeId;
   backgroundId: BackgroundId;
@@ -773,6 +779,8 @@ export interface ShopSettings {
   stationColors?: StationColorMap;
   stationTitleSize?: StationTitleSizeId;
   bankCards?: BankCardConfig[];
+  debtorSyncEnabled?: boolean;
+  debtorWebhookUrl?: string;
 }
 
 export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
@@ -784,6 +792,9 @@ export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   posEndpoint: 'http://localhost:8080/api/pos/pay',
   soundEnabled: true,
   voiceAlertsEnabled: true,
+  voiceGender: 'male',
+  voiceName: '',
+  voiceRepeatMode: 'once',
   themeColor: '#10b981',
   surfaceTheme: 'slate',
   backgroundId: 'solid-color',
@@ -805,7 +816,39 @@ export const DEFAULT_SHOP_SETTINGS: ShopSettings = {
   stationColors: { ...DEFAULT_STATION_COLORS },
   stationTitleSize: 'lg',
   bankCards: [],
+  debtorSyncEnabled: false,
+  debtorWebhookUrl: '',
 };
+
+export interface DailyDeviceAmounts {
+  pos: number;
+  cash: number;
+  cardToCard: number;
+  debt: number;
+  cardAndPos: number;
+  cashAndPos: number;
+}
+
+export interface DailyDeviceOverride {
+  pos?: number;
+  cash?: number;
+  cardToCard?: number;
+  debt?: number;
+  cardAndPos?: number;
+  cashAndPos?: number;
+  updatedJalaliDate?: string;
+  updatedJalaliTime?: string;
+}
+
+export interface DailyRevenueOverrideEntry {
+  jalaliDate: string;
+  devices: Partial<Record<'1' | '2' | '3' | '4', DailyDeviceOverride>>;
+  manualProfitOverride?: number | null;
+  updatedJalaliDate?: string;
+  updatedJalaliTime?: string;
+}
+
+export type DailyRevenueOverridesMap = Record<string, DailyRevenueOverrideEntry>;
 
 export interface CoPlayerState {
   status: StationStatus;
@@ -817,6 +860,8 @@ export interface CoPlayerState {
   pausedAtMs: number;
   accumulatedPausedMs: number;
   customerName: string;
+  alert5Sent?: boolean;
+  alertEndSent?: boolean;
 }
 
 export const createDefaultCoPlayer = (): CoPlayerState => ({
@@ -829,6 +874,8 @@ export const createDefaultCoPlayer = (): CoPlayerState => ({
   pausedAtMs: 0,
   accumulatedPausedMs: 0,
   customerName: '',
+  alert5Sent: false,
+  alertEndSent: false,
 });
 
 export interface StationState {
@@ -845,6 +892,7 @@ export interface StationState {
   alarmSound: AlarmSoundType;
   customerName: string;
   roundingMode: RoundingMode;
+  manualAdjustment?: number;
   buffetAmount: number;
   buffetSummary: string;
   extraRounds: number;
@@ -854,6 +902,8 @@ export interface StationState {
   prepaidCashAmount?: number;
   prepaidCardId?: string;
   prepaidRef?: string;
+  alert5Sent?: boolean;
+  alertEndSent?: boolean;
 }
 
 const DEFAULT_ALARMS: Record<1 | 2 | 3 | 4, AlarmSoundType> = {
@@ -878,10 +928,13 @@ export const createInitialStations = (): StationState[] =>
     alarmSound: DEFAULT_ALARMS[num],
     customerName: '',
     roundingMode: 'none',
+    manualAdjustment: 0,
     buffetAmount: 0,
     buffetSummary: '',
     extraRounds: 0,
     coPlayer: createDefaultCoPlayer(),
+    alert5Sent: false,
+    alertEndSent: false,
     prepaidAmount: 0,
     prepaidMethod: 'none',
     prepaidCashAmount: 0,

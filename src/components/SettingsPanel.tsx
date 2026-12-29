@@ -53,9 +53,13 @@ import {
   type BrandFontId,
   type BrandSizeId,
   type ColorMode,
+  type DailyRevenueOverrideEntry,
+  type DailyRevenueOverridesMap,
   type DebtorRecord,
   type ExpenseCategory,
   type ExpenseRecord,
+  type VoiceGender,
+  type VoiceRepeatMode,
   type PaymentMethod,
   type PosMode,
   type RoundingStep,
@@ -88,6 +92,7 @@ import {
 } from '../utils/securityLock';
 import {
   announceVoiceTest,
+  getAvailableSystemVoices,
   getPersianVoiceInfo,
   playEndAlarm,
 } from '../utils/sound';
@@ -97,6 +102,7 @@ import type { NetworkDiagnosticsState } from '../hooks/useNetworkDiagnostics';
 import { AlertsPanel } from './AlertsPanel';
 import { CashboxPanel } from './CashboxPanel';
 import { DebtorsPanel } from './DebtorsPanel';
+import { DebtorSyncCard } from './DebtorSyncCard';
 
 const ReportsPanel = lazy(() =>
   import('./ReportsPanel').then((m) => ({ default: m.ReportsPanel })),
@@ -175,18 +181,24 @@ interface SettingsPanelProps {
     cardId?: string,
   ) => Promise<void>;
   onDeleteDebtor: (debtorId: string) => Promise<void>;
-  onAddExpense: (params: {
+  onImportDebtors?: (debtors: DebtorRecord[]) => Promise<void>;
+  revenueOverrides?: DailyRevenueOverridesMap;
+  onSaveRevenueOverride?: (
+    dateKey: string,
+    entry: DailyRevenueOverrideEntry,
+  ) => Promise<void>;
+  onAddExpense?: (params: {
     title: string;
     category: ExpenseCategory;
     amount: number;
     paymentMethod: PaymentMethod;
     note: string;
   }) => Promise<void>;
-  onDeleteExpense: (expenseId: string) => Promise<void>;
-  onAddShiftClosing: (
+  onDeleteExpense?: (expenseId: string) => Promise<void>;
+  onAddShiftClosing?: (
     params: Omit<ShiftClosingRecord, 'id' | 'jalaliDate' | 'jalaliTime' | 'createdAtMs'>,
   ) => Promise<void>;
-  onDeleteShiftClosing: (shiftId: string) => Promise<void>;
+  onDeleteShiftClosing?: (shiftId: string) => Promise<void>;
   onDeleteAlert: (alertId: string) => Promise<void>;
   onClearAllAlerts: () => Promise<void>;
   onMarkAlertsRead: () => void;
@@ -269,10 +281,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onEditDebtor,
   onSettleDebtor,
   onDeleteDebtor,
-  onAddExpense,
-  onDeleteExpense,
-  onAddShiftClosing,
-  onDeleteShiftClosing,
+  onImportDebtors,
+  revenueOverrides,
+  onSaveRevenueOverride,
   onDeleteAlert,
   onClearAllAlerts,
   onMarkAlertsRead,
@@ -318,7 +329,23 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [voiceAlertsEnabled, setVoiceAlertsEnabled] = useState(
     settings.voiceAlertsEnabled ?? true,
   );
-  const [voiceInfo, setVoiceInfo] = useState(() => getPersianVoiceInfo());
+  const [voiceGender, setVoiceGender] = useState<VoiceGender>(
+    settings.voiceGender === 'female' ? 'female' : 'male',
+  );
+  const [voiceName, setVoiceName] = useState<string>(settings.voiceName || '');
+  const [voiceRepeatMode, setVoiceRepeatMode] = useState<VoiceRepeatMode>(
+    settings.voiceRepeatMode === 'alarm' ? 'alarm' : 'once',
+  );
+  const [systemVoices, setSystemVoices] = useState(() =>
+    getAvailableSystemVoices(),
+  );
+  const [voiceInfo, setVoiceInfo] = useState(() =>
+    getPersianVoiceInfo({
+      gender: settings.voiceGender === 'female' ? 'female' : 'male',
+      voiceName: settings.voiceName || '',
+      repeatMode: settings.voiceRepeatMode === 'alarm' ? 'alarm' : 'once',
+    }),
+  );
   const [themeColor, setThemeColor] = useState(settings.themeColor);
   const [surfaceTheme, setSurfaceTheme] = useState<SurfaceThemeId>(
     settings.surfaceTheme,
@@ -387,7 +414,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   }, []);
 
   useEffect(() => {
-    const syncVoiceInfo = () => setVoiceInfo(getPersianVoiceInfo());
+    const syncVoiceInfo = () => {
+      setSystemVoices(getAvailableSystemVoices());
+      setVoiceInfo(
+        getPersianVoiceInfo({
+          gender: voiceGender,
+          voiceName,
+          repeatMode: voiceRepeatMode,
+        }),
+      );
+    };
     syncVoiceInfo();
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
@@ -400,7 +436,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       }
     }
     return undefined;
-  }, []);
+  }, [voiceGender, voiceName, voiceRepeatMode]);
 
   useEffect(() => {
     setRate2(String(settings.rate2Controllers));
@@ -415,6 +451,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     setPosEndpoint(settings.posEndpoint);
     setSoundEnabled(settings.soundEnabled);
     setVoiceAlertsEnabled(settings.voiceAlertsEnabled ?? true);
+    setVoiceGender(settings.voiceGender === 'female' ? 'female' : 'male');
+    setVoiceName(settings.voiceName || '');
+    setVoiceRepeatMode(settings.voiceRepeatMode === 'alarm' ? 'alarm' : 'once');
     setThemeColor(settings.themeColor);
     setSurfaceTheme(settings.surfaceTheme);
     setBackgroundId(settings.backgroundId);
@@ -459,6 +498,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     posEndpoint: posEndpoint.trim().slice(0, SCHEMA_LIMITS.POS_ENDPOINT_MAX),
     soundEnabled,
     voiceAlertsEnabled,
+    voiceGender,
+    voiceName,
+    voiceRepeatMode,
     themeColor,
     surfaceTheme,
     backgroundId,
@@ -476,6 +518,8 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     stationColors,
     stationTitleSize,
     bankCards,
+    debtorSyncEnabled: settings.debtorSyncEnabled ?? false,
+    debtorWebhookUrl: settings.debtorWebhookUrl || '',
     ...overrides,
   });
 
@@ -504,6 +548,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
     if (overrides.bankCards) setBankCards(overrides.bankCards);
     if (typeof overrides.voiceAlertsEnabled === 'boolean') {
       setVoiceAlertsEnabled(overrides.voiceAlertsEnabled);
+    }
+    if (overrides.voiceGender) {
+      setVoiceGender(overrides.voiceGender);
+    }
+    if (typeof overrides.voiceName === 'string') {
+      setVoiceName(overrides.voiceName);
+    }
+    if (overrides.voiceRepeatMode) {
+      setVoiceRepeatMode(overrides.voiceRepeatMode);
     }
     await onSaveSettings(buildCurrentSettings(overrides));
   };
@@ -638,7 +691,7 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             }`}
           >
             <Calculator className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-            <span className="truncate">صندوق و شیفت</span>
+            <span className="truncate">درآمد امروز از دستگاه‌ها</span>
           </button>
 
           <button
@@ -747,6 +800,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
         <DebtorsPanel
           debtors={debtors}
           bankCards={bankCards}
+          settings={settings}
+          onImportDebtors={onImportDebtors}
+          onOpenSyncSettings={() => setSectionTab('general')}
           onAddDebtor={onAddDebtor}
           onEditDebtor={onEditDebtor}
           onSettleDebtor={onSettleDebtor}
@@ -757,13 +813,11 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       {sectionTab === 'cashbox' ? (
         <CashboxPanel
           transactions={transactions}
-          expenses={expenses}
-          shiftClosings={shiftClosings}
-          localDeviceLabel={localDeviceLabel}
-          onAddExpense={onAddExpense}
-          onDeleteExpense={onDeleteExpense}
-          onAddShiftClosing={onAddShiftClosing}
-          onDeleteShiftClosing={onDeleteShiftClosing}
+          debtors={debtors}
+          stationColors={stationColors}
+          dailyCostPerConsole={parseNum(dailyCost, SCHEMA_LIMITS.MAX_RATE)}
+          revenueOverrides={revenueOverrides}
+          onSaveRevenueOverride={onSaveRevenueOverride}
         />
       ) : null}
 
@@ -1885,37 +1939,17 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 </span>
               </label>
             </div>
-
-            <div className="pt-2 border-t border-slate-200/80 dark:border-white/10">
-              <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-2">
-                گام گرد کردن مبالغ دستگاه‌ها (به بالا یا پایین)
-              </span>
-              <div className="grid grid-cols-3 gap-1.5 sm:gap-2 max-w-md">
-                {ROUNDING_STEP_OPTIONS.map((opt) => {
-                  const active = roundingStep === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => handleInstantUpdate({ roundingStep: opt.value })}
-                      className={`min-w-0 py-2 px-1.5 sm:px-3 rounded-xl border text-[11px] sm:text-xs font-digits font-bold transition-colors truncate cursor-pointer ${
-                        active
-                          ? 'border-transparent'
-                          : 'border-slate-300/75 dark:border-white/10 bg-slate-100/80 dark:bg-black/35 text-slate-700 dark:text-slate-300 hover:bg-white dark:hover:bg-white/5'
-                      }`}
-                      style={
-                        active
-                          ? { backgroundColor: themeColor, color: accentFg }
-                          : undefined
-                      }
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
           </div>
+
+          {/* Debtor Software Webhook / JSON Sync Configuration */}
+          <DebtorSyncCard
+            debtors={debtors}
+            settings={settings}
+            onSaveSyncSettings={async (updates) => {
+              await handleInstantUpdate(updates);
+            }}
+            onImportDebtors={onImportDebtors}
+          />
 
           {/* POS Terminal Connection Settings */}
           <div className={`${glassCard} p-4 sm:p-5 space-y-4`}>
@@ -2082,64 +2116,224 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </div>
           </div>
 
-          {/* Persian Voice Announcements (Web Speech API, male voice priority) */}
-          <div className={`${glassCard} p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4`}>
-            <div className="flex items-start gap-3">
-              <Megaphone className="w-5 h-5 text-cyan-500 dark:text-cyan-400 shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                <div className="text-sm font-bold text-slate-900 dark:text-white">
-                  اعلام صوتی فارسی
+          {/* Persian Voice Announcements (Web Speech API, fa-IR, full controls) */}
+          <div className={`${glassCard} p-4 sm:p-5 space-y-4`}>
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <Megaphone className="w-5 h-5 text-cyan-500 dark:text-cyan-400 shrink-0 mt-0.5" />
+                <div className="space-y-1">
+                  <div className="text-sm font-bold text-slate-900 dark:text-white">
+                    اعلام صوتی فارسی
+                  </div>
+                  <div className="text-xs text-slate-600 dark:text-slate-400">
+                    اعلام دقیق ۵ دقیقه مانده و پایان زمان میز (شامل وقت نفر دوم) با Web Speech API و ذخیره مستقل پرچم هر سفارش
+                  </div>
                 </div>
-                <div className="text-xs text-slate-600 dark:text-slate-400">
-                  پخش یک‌باره پیام صوتی ۵ دقیقه مانده و پایان زمان (شامل وقت نفر دوم) با اولویت صدای مرد فارسی
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400/90">
-                  {!voiceInfo.supported
-                    ? 'مرورگر این دستگاه از اعلام صوتی پشتیبانی نمی‌کند.'
-                    : voiceInfo.isPersian && voiceInfo.isMaleMatched && voiceInfo.voiceName
-                      ? `صدای انتخاب‌شده: ${voiceInfo.voiceName} (مرد فارسی)`
-                      : voiceInfo.isPersian && voiceInfo.voiceName
-                        ? `صدای انتخاب‌شده: ${voiceInfo.voiceName} (تنظیم بم‌تر برای لحن مردانه)`
-                        : 'صدای فارسی اختصاصی یافت نشد؛ از خروجی پیش‌فرض مرورگر با لحن بم‌تر استفاده می‌شود.'}
-                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!voiceInfo.supported}
+                  onClick={() => {
+                    announceVoiceTest({
+                      gender: voiceGender,
+                      voiceName,
+                      repeatMode: voiceRepeatMode,
+                    });
+                    setSystemVoices(getAvailableSystemVoices());
+                    setVoiceInfo(
+                      getPersianVoiceInfo({
+                        gender: voiceGender,
+                        voiceName,
+                        repeatMode: voiceRepeatMode,
+                      }),
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300/80 dark:border-white/15 bg-slate-100/80 dark:bg-black/40 hover:bg-white dark:hover:bg-white/10 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <Volume2 className="w-4 h-4 text-cyan-500 dark:text-cyan-400" />
+                  <span>تست اعلام صوتی</span>
+                </button>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={voiceAlertsEnabled}
+                  onClick={() => {
+                    const next = !voiceAlertsEnabled;
+                    void handleInstantUpdate({ voiceAlertsEnabled: next });
+                  }}
+                  style={
+                    voiceAlertsEnabled
+                      ? { backgroundColor: themeColor, color: accentFg }
+                      : undefined
+                  }
+                  className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-all active:scale-[0.97] cursor-pointer ${
+                    voiceAlertsEnabled
+                      ? 'shadow-sm'
+                      : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300 dark:border-white/10'
+                  }`}
+                >
+                  {voiceAlertsEnabled ? 'اعلام صوتی روشن است' : 'اعلام صوتی خاموش است'}
+                </button>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={!voiceInfo.supported}
-                onClick={() => {
-                  announceVoiceTest();
-                  setVoiceInfo(getPersianVoiceInfo());
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300/80 dark:border-white/15 bg-slate-100/80 dark:bg-black/40 hover:bg-white dark:hover:bg-white/10 text-xs font-semibold text-slate-800 dark:text-slate-100 transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-              >
-                <Volume2 className="w-4 h-4 text-cyan-500 dark:text-cyan-400" />
-                <span>تست اعلام صوتی</span>
-              </button>
+            {!voiceInfo.supported ? (
+              <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs font-semibold text-rose-700 dark:text-rose-200">
+                مرورگر این دستگاه از سیستم اعلام صوتی (Web Speech API) پشتیبانی نمی‌کند.
+              </div>
+            ) : !voiceInfo.hasAnyPersianVoice ? (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-800 dark:text-amber-200">
+                صدای فارسی (fa-IR) روی این دستگاه نصب نیست؛ در صورت نبود آن، مرورگر ممکن است پیام را بدون صدا یا با لهجه پیش‌فرض پخش کند. می‌توانید از تنظیمات سیستم‌عامل بسته صوتی فارسی اضافه کنید یا یک صدا را دستی از لیست پایین انتخاب نمایید.
+              </div>
+            ) : (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-[11px] font-semibold text-emerald-800 dark:text-emerald-200">
+                صدای فعال: {voiceInfo.voiceName || 'پیش‌فرض فارسی'}{' '}
+                {voiceGender === 'male'
+                  ? voiceInfo.genderMatched
+                    ? '(مرد فارسی)'
+                    : '(تنظیم لحن بم‌تر مردانه)'
+                  : voiceInfo.genderMatched
+                    ? '(زن فارسی)'
+                    : '(تنظیم لحن زیرتر زنانه)'}
+              </div>
+            )}
 
-              <button
-                type="button"
-                role="switch"
-                aria-checked={voiceAlertsEnabled}
-                onClick={() => {
-                  const next = !voiceAlertsEnabled;
-                  void handleInstantUpdate({ voiceAlertsEnabled: next });
-                }}
-                style={
-                  voiceAlertsEnabled
-                    ? { backgroundColor: themeColor, color: accentFg }
-                    : undefined
-                }
-                className={`px-3.5 py-2 rounded-xl text-xs font-semibold transition-all active:scale-95 cursor-pointer ${
-                  voiceAlertsEnabled
-                    ? 'shadow-sm'
-                    : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border border-slate-300 dark:border-white/10'
-                }`}
-              >
-                {voiceAlertsEnabled ? 'اعلام صوتی روشن است' : 'اعلام صوتی خاموش است'}
-              </button>
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
+              {/* Speaker Gender */}
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
+                  صدای گوینده (مرد / زن)
+                </label>
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100/80 dark:bg-black/35 border border-slate-300/70 dark:border-white/10">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleInstantUpdate({ voiceGender: 'male', voiceName: '' })
+                    }
+                    style={
+                      voiceGender === 'male'
+                        ? { backgroundColor: themeColor, color: accentFg }
+                        : undefined
+                    }
+                    className={`py-1.5 px-2 rounded-lg text-xs font-bold transition-all active:scale-[0.97] cursor-pointer ${
+                      voiceGender === 'male'
+                        ? 'shadow-sm'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    مرد
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleInstantUpdate({ voiceGender: 'female', voiceName: '' })
+                    }
+                    style={
+                      voiceGender === 'female'
+                        ? { backgroundColor: themeColor, color: accentFg }
+                        : undefined
+                    }
+                    className={`py-1.5 px-2 rounded-lg text-xs font-bold transition-all active:scale-[0.97] cursor-pointer ${
+                      voiceGender === 'female'
+                        ? 'shadow-sm'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    زن
+                  </button>
+                </div>
+              </div>
+
+              {/* Repeat / Alarm Mode */}
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
+                  حالت زنگ / تکرار
+                </label>
+                <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100/80 dark:bg-black/35 border border-slate-300/70 dark:border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => void handleInstantUpdate({ voiceRepeatMode: 'once' })}
+                    style={
+                      voiceRepeatMode === 'once'
+                        ? { backgroundColor: themeColor, color: accentFg }
+                        : undefined
+                    }
+                    className={`py-1.5 px-2 rounded-lg text-xs font-bold transition-all active:scale-[0.97] cursor-pointer ${
+                      voiceRepeatMode === 'once'
+                        ? 'shadow-sm'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    عادی (۱ بار)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleInstantUpdate({ voiceRepeatMode: 'alarm' })}
+                    style={
+                      voiceRepeatMode === 'alarm'
+                        ? { backgroundColor: themeColor, color: accentFg }
+                        : undefined
+                    }
+                    className={`py-1.5 px-2 rounded-lg text-xs font-bold transition-all active:scale-[0.97] cursor-pointer ${
+                      voiceRepeatMode === 'alarm'
+                        ? 'shadow-sm'
+                        : 'text-slate-700 dark:text-slate-300 hover:bg-white/60 dark:hover:bg-white/10'
+                    }`}
+                  >
+                    حالت زنگ (۳ بار)
+                  </button>
+                </div>
+              </div>
+
+              {/* Installed System Voices Dropdown */}
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="mrfifa-voice-select"
+                  className="block text-xs font-bold text-slate-700 dark:text-slate-200"
+                >
+                  انتخاب از صداهای نصب‌شده سیستم
+                </label>
+                <select
+                  id="mrfifa-voice-select"
+                  disabled={!voiceInfo.supported}
+                  value={voiceName}
+                  onChange={(e) => void handleInstantUpdate({ voiceName: e.target.value })}
+                  className="w-full rounded-xl border border-slate-300/80 dark:border-white/15 bg-white/85 dark:bg-black/45 px-2.5 py-2 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:border-cyan-500 disabled:opacity-50"
+                >
+                  <option value="" className="bg-white dark:bg-[#0f1724]">
+                    خودکار ({voiceGender === 'male' ? 'اولویت مرد فارسی' : 'اولویت زن فارسی'})
+                  </option>
+                  {systemVoices.persian.length > 0 ? (
+                    <optgroup label="صداهای فارسی (fa-IR)" className="bg-white dark:bg-[#0f1724]">
+                      {systemVoices.persian.map((v) => (
+                        <option
+                          key={v.name}
+                          value={v.name}
+                          className="bg-white dark:bg-[#0f1724]"
+                        >
+                          {v.name} ({v.lang})
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null}
+                  {systemVoices.other.length > 0 ? (
+                    <optgroup label="سایر صداهای سیستم" className="bg-white dark:bg-[#0f1724]">
+                      {systemVoices.other.slice(0, 40).map((v) => (
+                        <option
+                          key={v.name}
+                          value={v.name}
+                          className="bg-white dark:bg-[#0f1724]"
+                        >
+                          {v.name} ({v.lang})
+                        </option>
+                      ))}
+                    </optgroup>
+                  ) : null}
+                </select>
+              </div>
             </div>
           </div>
 
