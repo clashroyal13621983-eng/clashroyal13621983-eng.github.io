@@ -85,6 +85,8 @@ export const LOCAL_KEYS = {
   DEBTOR_SYNC_QUEUE: 'mrfifa_debtor_sync_queue_v1',
   DEBTOR_SYNC_LOG: 'mrfifa_debtor_sync_log_v1',
   DAILY_REVENUE_OVERRIDES: 'mrfifa_daily_revenue_overrides_v1',
+  SHARED_AI_EVENTS: 'mrfifa_shared_ai_events_v1',
+  STATION_COLORS: 'mrfifa_station_colors_v1',
 } as const;
 
 export interface LastBackupRecord {
@@ -192,11 +194,26 @@ export function clampBoundedRate(val: unknown, fallback: number): number {
   return Math.max(0, Math.min(SCHEMA_LIMITS.MAX_RATE, n));
 }
 
-export function sanitizeColorHex(val: unknown, fallback: string): string {
-  if (typeof val === 'string' && val.trim().length >= 4 && val.trim().length <= 16) {
-    return val.trim();
+export function normalizeValidHexColor(val: unknown): string | null {
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return trimmed.toLowerCase();
   }
-  return fallback;
+  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const r = trimmed[1];
+    const g = trimmed[2];
+    const b = trimmed[3];
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  if (/^#[0-9a-fA-F]{8}$/.test(trimmed)) {
+    return trimmed.slice(0, 7).toLowerCase();
+  }
+  return null;
+}
+
+export function sanitizeColorHex(val: unknown, fallback: string): string {
+  return normalizeValidHexColor(val) ?? normalizeValidHexColor(fallback) ?? '#10b981';
 }
 
 export function migrateRatesAndFont(
@@ -251,14 +268,53 @@ export function isValidStationTitleSize(val: unknown): val is StationTitleSizeId
   );
 }
 
-export function sanitizeStationColors(raw: unknown): StationColorMap {
+export function extractValidStationColorOverrides(
+  raw: unknown,
+): Partial<StationColorMap> {
+  if (!raw || typeof raw !== 'object') return {};
+  const src = raw as Record<string, unknown>;
+  const out: Partial<StationColorMap> = {};
+  for (const key of ['1', '2', '3', '4'] as const) {
+    const valid = normalizeValidHexColor(src[key]);
+    if (valid) out[key] = valid;
+  }
+  return out;
+}
+
+export function sanitizeStationColors(
+  raw: unknown,
+  fallbackColors?: Partial<StationColorMap>,
+): StationColorMap {
   const src = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const fb = fallbackColors || {};
   return {
-    '1': sanitizeColorHex(src['1'], DEFAULT_STATION_COLORS['1']),
-    '2': sanitizeColorHex(src['2'], DEFAULT_STATION_COLORS['2']),
-    '3': sanitizeColorHex(src['3'], DEFAULT_STATION_COLORS['3']),
-    '4': sanitizeColorHex(src['4'], DEFAULT_STATION_COLORS['4']),
+    '1': sanitizeColorHex(src['1'], fb['1'] || DEFAULT_STATION_COLORS['1']),
+    '2': sanitizeColorHex(src['2'], fb['2'] || DEFAULT_STATION_COLORS['2']),
+    '3': sanitizeColorHex(src['3'], fb['3'] || DEFAULT_STATION_COLORS['3']),
+    '4': sanitizeColorHex(src['4'], fb['4'] || DEFAULT_STATION_COLORS['4']),
   };
+}
+
+export function readSavedStationColorsLocal(): Partial<StationColorMap> {
+  const fromDedicated = extractValidStationColorOverrides(
+    readLocalJson<unknown>(LOCAL_KEYS.STATION_COLORS, null),
+  );
+  const fromSettingsRaw = readLocalJson<Record<string, unknown> | null>(
+    LOCAL_KEYS.SETTINGS,
+    null,
+  );
+  const fromSettings = extractValidStationColorOverrides(
+    fromSettingsRaw?.stationColors ?? fromSettingsRaw?.deviceColors,
+  );
+  return {
+    ...fromSettings,
+    ...fromDedicated,
+  };
+}
+
+export function persistStationColorsLocal(colors: StationColorMap): void {
+  const normalized = sanitizeStationColors(colors);
+  persistDualJson(LOCAL_KEYS.STATION_COLORS, normalized);
 }
 
 export function sanitizeBankCards(raw: unknown): BankCardConfig[] {
@@ -1339,6 +1395,10 @@ export async function persistAllDomainsDual(
   data: PersistedAppData,
 ): Promise<void> {
   safeSetLocalStorage(LOCAL_KEYS.SETTINGS, JSON.stringify(data.settings));
+  safeSetLocalStorage(
+    LOCAL_KEYS.STATION_COLORS,
+    JSON.stringify(sanitizeStationColors(data.settings.stationColors)),
+  );
   safeSetLocalStorage(LOCAL_KEYS.STATIONS, JSON.stringify(data.stations));
   safeSetLocalStorage(
     LOCAL_KEYS.TRANSACTIONS,
@@ -1390,6 +1450,10 @@ export async function persistAllDomainsDual(
 
   await Promise.all([
     writeIndexedDbValue(LOCAL_KEYS.SETTINGS, data.settings),
+    writeIndexedDbValue(
+      LOCAL_KEYS.STATION_COLORS,
+      sanitizeStationColors(data.settings.stationColors),
+    ),
     writeIndexedDbValue(LOCAL_KEYS.STATIONS, data.stations),
     writeIndexedDbValue(LOCAL_KEYS.TRANSACTIONS, data.transactions),
     writeIndexedDbValue(LOCAL_KEYS.DEBTORS, data.debtors),

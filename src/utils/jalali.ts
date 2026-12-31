@@ -88,3 +88,35 @@ export function formatJalaliMonthLabel(jalaliMonth: string): string {
   const monthName = JALALI_MONTH_NAMES[m] ?? m;
   return `${monthName} ${y}`;
 }
+
+export function normalizeJalaliDateInput(raw: string): string | null {
+  const cleaned = toEnglishDigits(raw || '')
+    .trim()
+    .replace(/-/g, '/')
+    .replace(/\./g, '/')
+    .replace(/\s+/g, '');
+  const match = cleaned.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (year < 1300 || year > 1500) return null;
+  if (month < 1 || month > 12) return null;
+  const maxDay = month <= 6 ? 31 : 30;
+  if (day < 1 || day > maxDay) return null;
+  return `${year}/${pad2(month)}/${pad2(day)}`;
+}
+
+export function normalizeJalaliTimeInput(raw: string): string | null {
+  const cleaned = toEnglishDigits(raw || '').trim().replace(/\s+/g, '');
+  const match = cleaned.match(/^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/);
+  if (!match) return null;
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  const second = match[3] !== undefined ? Number(match[3]) : 0;
+  if (hour < 0 || hour > 23) return null;
+  if (minute < 0 || minute > 59) return null;
+  if (second < 0 || second > 59) return null;
+  return `${pad2(hour)}:${pad2(minute)}:${pad2(second)}`;
+}
+

@@ -151,6 +151,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   const customersRef = useRef<CustomerRecord[]>(customers);
   customersRef.current = customers;
+  const settingsRef = useRef<ShopSettings>(settings);
+  settingsRef.current = settings;
 
   const loyaltyTargetHours = Math.max(
     SCHEMA_LIMITS.LOYALTY_HOURS_MIN,
@@ -187,14 +189,16 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setSplitCard('0');
     setSplitDebt('0');
 
-    const coAmt = Math.max(0, Number(request.coAmount) || 0);
-    const coSecs = Math.max(0, Number(request.coElapsedSeconds) || 0);
+    const latestSettings = settingsRef.current;
+    const coAmt = Math.max(0, Number.isFinite(Number(request.coAmount)) ? Number(request.coAmount) : 0);
+    const coSecs = Math.max(0, Number.isFinite(Number(request.coElapsedSeconds)) ? Math.floor(Number(request.coElapsedSeconds)) : 0);
+    const safeLiveAmt = Math.max(0, Number.isFinite(Number(request.liveAmount)) ? Number(request.liveAmount) : 0);
     const buffetAmt = Math.max(0, Number(request.station.buffetAmount) || 0);
     const extraRoundsCount = Math.max(
       0,
       Math.floor(Number(request.station.extraRounds) || 0),
     );
-    const extraRoundUnit = Math.max(0, Number(settings.extraRoundPrice) || 0);
+    const extraRoundUnit = Math.max(0, Number(latestSettings.extraRoundPrice) || 0);
     const extraRoundsAmt = extraRoundsCount * extraRoundUnit;
     const prepaidAmt = Math.max(
       0,
@@ -202,7 +206,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     );
     const subtotal = Math.max(
       0,
-      Math.round(request.liveAmount + coAmt + buffetAmt + extraRoundsAmt),
+      Math.round(safeLiveAmt + coAmt + buffetAmt + extraRoundsAmt),
     );
 
     const rawCustomer = (request.station.customerName || '').trim();
@@ -217,7 +221,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         SCHEMA_LIMITS.LOYALTY_HOURS_MIN,
         Math.min(
           SCHEMA_LIMITS.LOYALTY_HOURS_MAX,
-          Math.round(Number(settings.loyaltyHoursTarget) || 10),
+          Math.round(Number(latestSettings.loyaltyHoursTarget) || 10),
         ),
       ) * 60;
     const hasFreeHour = matched ? matched.loyaltyMinutes >= targetMins : false;
@@ -230,7 +234,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setManualAdjAmount(initialStationAdj);
     setCustomAdjInput('');
     setCustomAdjSign(1);
-    const cards = settings.bankCards || [];
+    const cards = latestSettings.bankCards || [];
     setSelectedCardId(request.station.prepaidCardId || cards[0]?.id || '');
 
     setRedeemFreeHour(false);
@@ -292,7 +296,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
     setSubmitting(false);
     setShowReceipt(false);
     setCopiedReceipt(false);
-  }, [request, settings.extraRoundPrice, settings.loyaltyHoursTarget, settings.bankCards]);
+  }, [request]);
 
   const rawCustomerName = (request?.station.customerName || '').trim();
   const matchedCustomer = useMemo(() => {
@@ -324,7 +328,17 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   const bankCards = settings.bankCards || [];
   const selectedCard =
     bankCards.find((c) => c.id === selectedCardId) || bankCards[0] || null;
-  const elapsedMinutes = request.elapsedSeconds / 60;
+  const safeRequestLive = Math.max(
+    0,
+    Number.isFinite(Number(request.liveAmount)) ? Number(request.liveAmount) : 0,
+  );
+  const safeRequestElapsed = Math.max(
+    0,
+    Number.isFinite(Number(request.elapsedSeconds))
+      ? Math.floor(Number(request.elapsedSeconds))
+      : 0,
+  );
+  const elapsedMinutes = safeRequestElapsed / 60;
   const isInHourRoundingWindow = elapsedMinutes >= 48 && elapsedMinutes <= 51;
   const freeHourValue = Math.max(
     0,
@@ -332,8 +346,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
   );
   const effectiveLiveAmount =
     roundToFullHour && isInHourRoundingWindow
-      ? Math.max(request.liveAmount, freeHourValue)
-      : request.liveAmount;
+      ? Math.max(safeRequestLive, freeHourValue)
+      : safeRequestLive;
   const baseSubtotal = Math.max(
     0,
     Math.round(effectiveLiveAmount + coAmt + buffetAmt + extraAmt),
@@ -530,12 +544,15 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           station: request.station,
           method: 'pos',
           finalAmount: parsedAmount,
-          elapsedSeconds: request.elapsedSeconds,
+          elapsedSeconds: safeRequestElapsed,
           posRef: res.posRef,
           adjustmentAmount: manualAdjAmount || undefined,
           note: buildNoteWithAdjustments(note),
           ...buildLoyaltyPayload(),
         });
+      } catch (err) {
+        console.error('POS checkout confirmation failed:', err);
+        setErrorMsg('خطا در ثبت تسویه حساب پوز. لطفاً دوباره تلاش کنید.');
       } finally {
         setSubmitting(false);
       }
@@ -578,6 +595,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setErrorMsg('');
     const loyaltyPayload = buildLoyaltyPayload();
     const finalNote = buildNoteWithAdjustments(note);
@@ -596,11 +614,12 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           lastName: lastName.trim().slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
           phone: cleanPhone.slice(0, SCHEMA_LIMITS.PHONE_MAX),
           amount: parsedAmount,
-          elapsedSeconds: request.elapsedSeconds,
+          elapsedSeconds: safeRequestElapsed,
           note: finalNote.slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
           ...loyaltyPayload,
         });
-      } catch {
+      } catch (err) {
+        console.error('Debtor checkout failed:', err);
         setErrorMsg('خطا در ثبت بدهکار.');
         setSubmitting(false);
       }
@@ -628,7 +647,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           posAmount: posLeg,
           cardToCardAmount: cardLeg,
           debtAmount: debtLeg,
-          elapsedSeconds: request.elapsedSeconds,
+          elapsedSeconds: safeRequestElapsed,
           posRef:
             posLeg > 0 || cardLeg > 0
               ? toEnglishDigits(posRef).trim().slice(0, SCHEMA_LIMITS.POS_REF_MAX)
@@ -641,7 +660,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
           phone: toEnglishDigits(phone).trim().slice(0, SCHEMA_LIMITS.PHONE_MAX),
           ...loyaltyPayload,
         });
-      } catch {
+      } catch (err) {
+        console.error('Split checkout failed:', err);
         setErrorMsg('خطا در ثبت پرداخت ترکیبی.');
         setSubmitting(false);
       }
@@ -654,7 +674,7 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         station: request.station,
         method: activeMethod,
         finalAmount: parsedAmount,
-        elapsedSeconds: request.elapsedSeconds,
+        elapsedSeconds: safeRequestElapsed,
         posRef:
           activeMethod === 'pos' || activeMethod === 'card_to_card'
             ? toEnglishDigits(posRef).trim().slice(0, SCHEMA_LIMITS.POS_REF_MAX)
@@ -664,7 +684,8 @@ export const CheckoutModal: React.FC<CheckoutModalProps> = ({
         note: finalNote,
         ...loyaltyPayload,
       });
-    } catch {
+    } catch (err) {
+      console.error('Payment checkout failed:', err);
       setErrorMsg('خطا در ثبت تسویه حساب.');
       setSubmitting(false);
     }

@@ -3,6 +3,7 @@ import {
   ArrowRight,
   BarChart3,
   Bell,
+  Bot,
   Calculator,
   Check,
   Clock,
@@ -63,6 +64,7 @@ import {
   type PaymentMethod,
   type PosMode,
   type RoundingStep,
+  type SharedAiEventRecord,
   type ShiftClosingRecord,
   type ShopSettings,
   type StationColorMap,
@@ -110,10 +112,14 @@ const ReportsPanel = lazy(() =>
 const NetworkStatusPanel = lazy(() =>
   import('./NetworkStatusPanel').then((m) => ({ default: m.NetworkStatusPanel })),
 );
+const AiAssistantPanel = lazy(() =>
+  import('./AiAssistantPanel').then((m) => ({ default: m.AiAssistantPanel })),
+);
 
 export type SettingsTabId =
   | 'general'
   | 'debtors'
+  | 'ai'
   | 'cashbox'
   | 'reports'
   | 'alerts'
@@ -158,6 +164,8 @@ interface SettingsPanelProps {
     amount: number;
     stationNumber: 0 | 1 | 2 | 3 | 4;
     durationSeconds?: number;
+    jalaliDate?: string;
+    jalaliTime?: string;
     note: string;
   }) => Promise<void>;
   onEditDebtor?: (
@@ -170,6 +178,8 @@ interface SettingsPanelProps {
       originalAmount: number;
       stationNumber: 0 | 1 | 2 | 3 | 4;
       durationSeconds: number;
+      jalaliDate?: string;
+      jalaliTime?: string;
       note: string;
     },
   ) => Promise<void>;
@@ -182,6 +192,9 @@ interface SettingsPanelProps {
   ) => Promise<void>;
   onDeleteDebtor: (debtorId: string) => Promise<void>;
   onImportDebtors?: (debtors: DebtorRecord[]) => Promise<void>;
+  sharedAiEvents?: SharedAiEventRecord[];
+  onSyncAllDebtorsToShared?: () => Promise<number>;
+  onEmitSharedAiEvent?: (type: string, payload: Record<string, unknown>) => Promise<void>;
   revenueOverrides?: DailyRevenueOverridesMap;
   onSaveRevenueOverride?: (
     dateKey: string,
@@ -282,6 +295,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   onSettleDebtor,
   onDeleteDebtor,
   onImportDebtors,
+  sharedAiEvents = [],
+  onSyncAllDebtorsToShared,
+  onEmitSharedAiEvent,
   revenueOverrides,
   onSaveRevenueOverride,
   onDeleteAlert,
@@ -678,6 +694,24 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
           <button
             type="button"
+            onClick={() => setSectionTab('ai')}
+            style={
+              sectionTab === 'ai'
+                ? { backgroundColor: themeColor, color: accentFg }
+                : undefined
+            }
+            className={`min-w-0 inline-flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-2 rounded-xl text-[11px] sm:text-sm font-semibold transition-all active:scale-95 cursor-pointer ${
+              sectionTab === 'ai'
+                ? 'shadow-sm'
+                : 'bg-slate-200/70 dark:bg-black/35 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-slate-300/75 dark:border-white/10'
+            }`}
+          >
+            <Bot className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0 text-sky-500 dark:text-sky-300" />
+            <span className="truncate">دستیار هوش مصنوعی</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setSectionTab('cashbox')}
             style={
               sectionTab === 'cashbox'
@@ -808,6 +842,34 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           onSettleDebtor={onSettleDebtor}
           onDeleteDebtor={onDeleteDebtor}
         />
+      ) : null}
+
+      {sectionTab === 'ai' ? (
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center gap-2 py-16 text-xs text-slate-500 dark:text-slate-300">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              <span>در حال بارگذاری دستیار هوش مصنوعی...</span>
+            </div>
+          }
+        >
+          <AiAssistantPanel
+            debtors={debtors}
+            transactions={transactions}
+            expenses={expenses}
+            dailyCostPerConsole={parseNum(dailyCost, SCHEMA_LIMITS.MAX_RATE)}
+            revenueOverrides={revenueOverrides}
+            activeStationsCount={activeStationsCount}
+            sharedEvents={sharedAiEvents}
+            themeColor={themeColor}
+            isSignedIn={isSignedIn}
+            onAddDebtor={onAddDebtor}
+            onEditDebtor={onEditDebtor}
+            onSettleDebtor={onSettleDebtor}
+            onSyncAllDebtorsToShared={onSyncAllDebtorsToShared}
+            onEmitSharedAiEvent={onEmitSharedAiEvent}
+          />
+        </Suspense>
       ) : null}
 
       {sectionTab === 'cashbox' ? (
@@ -1518,8 +1580,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               {(['1', '2', '3', '4'] as const).map((key) => {
-                const currentColor =
-                  stationColors[key] || DEFAULT_STATION_COLORS[key];
+                const currentColor = (
+                  stationColors[key] || DEFAULT_STATION_COLORS[key]
+                ).toLowerCase();
                 return (
                   <div
                     key={key}
@@ -1537,11 +1600,15 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                         <input
                           type="color"
                           aria-label={`رنگ دستگاه شماره ${key}`}
-                          value={currentColor}
+                          value={
+                            /^#[0-9a-fA-F]{6}$/.test(currentColor)
+                              ? currentColor
+                              : DEFAULT_STATION_COLORS[key]
+                          }
                           onChange={(e) => {
                             const nextColors = {
                               ...stationColors,
-                              [key]: e.target.value,
+                              [key]: e.target.value.toLowerCase(),
                             };
                             void handleInstantUpdate({
                               stationColors: nextColors,

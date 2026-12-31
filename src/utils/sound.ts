@@ -25,52 +25,56 @@ function getAudioBus(): { ctx: AudioContext; out: AudioNode } | null {
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!AudioCtx) return null;
 
-  if (!sharedAudioCtx) {
-    sharedAudioCtx = new AudioCtx();
+  try {
+    if (!sharedAudioCtx) {
+      sharedAudioCtx = new AudioCtx();
 
-    // Broadcast loudness chain: Pre-drive -> Soft Saturator -> Presence Boost -> Brickwall Limiter
-    const preGain = sharedAudioCtx.createGain();
-    preGain.gain.setValueAtTime(1.85, sharedAudioCtx.currentTime);
+      // Broadcast loudness chain: Pre-drive -> Soft Saturator -> Presence Boost -> Brickwall Limiter
+      const preGain = sharedAudioCtx.createGain();
+      preGain.gain.setValueAtTime(1.85, sharedAudioCtx.currentTime);
 
-    const saturator = sharedAudioCtx.createWaveShaper();
-    saturator.curve = makeSoftClipCurve(2.8);
-    saturator.oversample = '2x';
+      const saturator = sharedAudioCtx.createWaveShaper();
+      saturator.curve = makeSoftClipCurve(2.8);
+      saturator.oversample = '2x';
 
-    const presenceBoost = sharedAudioCtx.createBiquadFilter();
-    presenceBoost.type = 'peaking';
-    presenceBoost.frequency.setValueAtTime(2200, sharedAudioCtx.currentTime);
-    presenceBoost.Q.setValueAtTime(0.9, sharedAudioCtx.currentTime);
-    presenceBoost.gain.setValueAtTime(5.5, sharedAudioCtx.currentTime);
+      const presenceBoost = sharedAudioCtx.createBiquadFilter();
+      presenceBoost.type = 'peaking';
+      presenceBoost.frequency.setValueAtTime(2200, sharedAudioCtx.currentTime);
+      presenceBoost.Q.setValueAtTime(0.9, sharedAudioCtx.currentTime);
+      presenceBoost.gain.setValueAtTime(5.5, sharedAudioCtx.currentTime);
 
-    const lowCut = sharedAudioCtx.createBiquadFilter();
-    lowCut.type = 'highpass';
-    lowCut.frequency.setValueAtTime(160, sharedAudioCtx.currentTime);
+      const lowCut = sharedAudioCtx.createBiquadFilter();
+      lowCut.type = 'highpass';
+      lowCut.frequency.setValueAtTime(160, sharedAudioCtx.currentTime);
 
-    const compressor = sharedAudioCtx.createDynamicsCompressor();
-    compressor.threshold.setValueAtTime(-22, sharedAudioCtx.currentTime);
-    compressor.knee.setValueAtTime(6, sharedAudioCtx.currentTime);
-    compressor.ratio.setValueAtTime(14, sharedAudioCtx.currentTime);
-    compressor.attack.setValueAtTime(0.001, sharedAudioCtx.currentTime);
-    compressor.release.setValueAtTime(0.12, sharedAudioCtx.currentTime);
+      const compressor = sharedAudioCtx.createDynamicsCompressor();
+      compressor.threshold.setValueAtTime(-22, sharedAudioCtx.currentTime);
+      compressor.knee.setValueAtTime(6, sharedAudioCtx.currentTime);
+      compressor.ratio.setValueAtTime(14, sharedAudioCtx.currentTime);
+      compressor.attack.setValueAtTime(0.001, sharedAudioCtx.currentTime);
+      compressor.release.setValueAtTime(0.12, sharedAudioCtx.currentTime);
 
-    const postGain = sharedAudioCtx.createGain();
-    postGain.gain.setValueAtTime(1.0, sharedAudioCtx.currentTime);
+      const postGain = sharedAudioCtx.createGain();
+      postGain.gain.setValueAtTime(1.0, sharedAudioCtx.currentTime);
 
-    preGain.connect(lowCut);
-    lowCut.connect(presenceBoost);
-    presenceBoost.connect(saturator);
-    saturator.connect(compressor);
-    compressor.connect(postGain);
-    postGain.connect(sharedAudioCtx.destination);
+      preGain.connect(lowCut);
+      lowCut.connect(presenceBoost);
+      presenceBoost.connect(saturator);
+      saturator.connect(compressor);
+      compressor.connect(postGain);
+      postGain.connect(sharedAudioCtx.destination);
 
-    masterBus = preGain;
+      masterBus = preGain;
+    }
+
+    if (sharedAudioCtx.state === 'suspended') {
+      sharedAudioCtx.resume().catch(() => {});
+    }
+
+    return masterBus ? { ctx: sharedAudioCtx, out: masterBus } : null;
+  } catch {
+    return null;
   }
-
-  if (sharedAudioCtx.state === 'suspended') {
-    sharedAudioCtx.resume().catch(() => {});
-  }
-
-  return masterBus ? { ctx: sharedAudioCtx, out: masterBus } : null;
 }
 
 function playTone(
@@ -108,299 +112,212 @@ function playTone(
   osc.stop(opts.start + opts.dur + 0.03);
 }
 
-function playFilteredNoiseBurst(
-  ctx: AudioContext,
-  out: AudioNode,
-  opts: {
-    start: number;
-    dur: number;
-    centerFreq: number;
-    q?: number;
-    gainPeak?: number;
-  },
-) {
-  const length = Math.max(1, Math.floor(ctx.sampleRate * opts.dur));
-  const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
-  const data = buffer.getChannelData(0);
-  for (let i = 0; i < length; i++) {
-    data[i] = Math.random() * 2 - 1;
+let sharedAlarmCtx: AudioContext | null = null;
+let alarmSuspendTimer: number | null = null;
+const activeAlarmChannels = new Map<
+  string,
+  { timers: number[]; nodes: Set<OscillatorNode> }
+>();
+
+function getAlarmAudioContext(): AudioContext | null {
+  if (typeof window === 'undefined') return null;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+  try {
+    if (!sharedAlarmCtx || sharedAlarmCtx.state === 'closed') {
+      sharedAlarmCtx = new AudioCtx();
+    }
+    if (alarmSuspendTimer !== null) {
+      window.clearTimeout(alarmSuspendTimer);
+      alarmSuspendTimer = null;
+    }
+    if (sharedAlarmCtx.state === 'suspended') {
+      void sharedAlarmCtx.resume().catch(() => {});
+    }
+    return sharedAlarmCtx;
+  } catch {
+    return null;
   }
+}
 
-  const src = ctx.createBufferSource();
-  src.buffer = buffer;
+function scheduleAlarmContextSuspendIfIdle(): void {
+  if (activeAlarmChannels.size > 0 || !sharedAlarmCtx) return;
+  if (alarmSuspendTimer !== null) {
+    window.clearTimeout(alarmSuspendTimer);
+  }
+  alarmSuspendTimer = window.setTimeout(() => {
+    alarmSuspendTimer = null;
+    if (activeAlarmChannels.size === 0 && sharedAlarmCtx && sharedAlarmCtx.state === 'running') {
+      void sharedAlarmCtx.suspend().catch(() => {});
+    }
+  }, 220);
+}
 
-  const filter = ctx.createBiquadFilter();
-  filter.type = 'bandpass';
-  filter.frequency.setValueAtTime(opts.centerFreq, opts.start);
-  filter.Q.setValueAtTime(opts.q ?? 4, opts.start);
+export function stopStationAlarm(channelKey: string): void {
+  const entry = activeAlarmChannels.get(channelKey);
+  if (!entry) return;
+  for (const timerId of entry.timers) {
+    window.clearTimeout(timerId);
+  }
+  entry.timers = [];
+  for (const osc of entry.nodes) {
+    try {
+      osc.onended = null;
+      osc.stop();
+    } catch {
+      // Oscillator may already have finished
+    }
+    try {
+      osc.disconnect();
+    } catch {
+      // Ignore
+    }
+  }
+  entry.nodes.clear();
+  activeAlarmChannels.delete(channelKey);
+  scheduleAlarmContextSuspendIfIdle();
+}
 
-  const gain = ctx.createGain();
-  const peak = opts.gainPeak ?? 0.35;
-  gain.gain.setValueAtTime(0.001, opts.start);
-  gain.gain.exponentialRampToValueAtTime(peak, opts.start + 0.015);
-  gain.gain.setValueAtTime(peak * 0.8, opts.start + opts.dur * 0.75);
-  gain.gain.exponentialRampToValueAtTime(0.001, opts.start + opts.dur);
+export function stopAllStationAlarms(): void {
+  for (const key of Array.from(activeAlarmChannels.keys())) {
+    stopStationAlarm(key);
+  }
+}
 
-  src.connect(filter);
-  filter.connect(gain);
-  gain.connect(out);
-  src.start(opts.start);
-  src.stop(opts.start + opts.dur + 0.02);
+function getGentleAlarmToneProfile(type: AlarmSoundType): {
+  freqs: [number, number, number];
+  wave: OscillatorType;
+  peak: number;
+  dur: number;
+} {
+  switch (type) {
+    case 'whistle':
+      return { freqs: [880, 987.77, 1174.66], wave: 'sine', peak: 0.2, dur: 0.16 };
+    case 'stadium':
+      return { freqs: [523.25, 659.25, 783.99], wave: 'triangle', peak: 0.22, dur: 0.18 };
+    case 'champions':
+      return { freqs: [587.33, 739.99, 880], wave: 'triangle', peak: 0.22, dur: 0.18 };
+    case 'goal':
+      return { freqs: [659.25, 783.99, 1046.5], wave: 'triangle', peak: 0.22, dur: 0.18 };
+    case 'bell':
+      return { freqs: [1046.5, 1046.5, 1318.51], wave: 'sine', peak: 0.2, dur: 0.19 };
+    case 'arcade':
+      return { freqs: [659.25, 880, 1046.5], wave: 'triangle', peak: 0.19, dur: 0.15 };
+    case 'gong':
+      return { freqs: [440, 523.25, 659.25], wave: 'sine', peak: 0.24, dur: 0.2 };
+    case 'siren':
+      return { freqs: [783.99, 659.25, 783.99], wave: 'sine', peak: 0.2, dur: 0.17 };
+    case 'sonar':
+      return { freqs: [987.77, 987.77, 987.77], wave: 'sine', peak: 0.2, dur: 0.18 };
+    case 'chime':
+    default:
+      return { freqs: [783.99, 987.77, 1174.66], wave: 'sine', peak: 0.21, dur: 0.18 };
+  }
+}
+
+/**
+ * Plays strictly 3 short, gentle beeps for a specific station channel,
+ * disconnects all audio nodes immediately after completion, and releases
+ * the alarm AudioContext when idle so music and Persian voice announcements
+ * are never blocked, clipped, or overlapped.
+ */
+export function playShortEndAlarm(
+  channelKey: string,
+  type: AlarmSoundType = 'chime',
+  staggerMs = 0,
+): void {
+  try {
+    // Stop any previous burst on this exact channel only (never affects other stations)
+    stopStationAlarm(channelKey);
+
+    const ctx = getAlarmAudioContext();
+    if (!ctx) return;
+
+    const profile = getGentleAlarmToneProfile(type);
+    const channel: { timers: number[]; nodes: Set<OscillatorNode> } = {
+      timers: [],
+      nodes: new Set(),
+    };
+    activeAlarmChannels.set(channelKey, channel);
+
+    const spacingMs = 340;
+    const baseDelay = Math.max(0, Math.min(400, staggerMs));
+
+    const playSingleGentleBeep = (freq: number) => {
+      try {
+        if (!activeAlarmChannels.has(channelKey)) return;
+        const activeCtx = getAlarmAudioContext();
+        if (!activeCtx) return;
+        const now = activeCtx.currentTime;
+        const osc = activeCtx.createOscillator();
+        const gain = activeCtx.createGain();
+        osc.type = profile.wave;
+        osc.frequency.setValueAtTime(freq, now);
+
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(profile.peak, now + 0.02);
+        gain.gain.setValueAtTime(profile.peak * 0.85, now + Math.max(0.03, profile.dur * 0.6));
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + profile.dur);
+
+        osc.connect(gain);
+        gain.connect(activeCtx.destination);
+        channel.nodes.add(osc);
+
+        osc.onended = () => {
+          channel.nodes.delete(osc);
+          try {
+            osc.disconnect();
+          } catch {
+            // Ignore
+          }
+          try {
+            gain.disconnect();
+          } catch {
+            // Ignore
+          }
+        };
+
+        osc.start(now);
+        osc.stop(now + profile.dur + 0.02);
+      } catch {
+        // Never let audio playback errors disrupt timers or checkout
+      }
+    };
+
+    // Exactly 3 short gentle beeps (index 0, 1, 2)
+    for (let i = 0; i < 3; i++) {
+      const delay = baseDelay + i * spacingMs;
+      const freq = profile.freqs[i];
+      if (delay === 0) {
+        playSingleGentleBeep(freq);
+      } else {
+        const timerId = window.setTimeout(() => {
+          channel.timers = channel.timers.filter((id) => id !== timerId);
+          playSingleGentleBeep(freq);
+        }, delay);
+        channel.timers.push(timerId);
+      }
+    }
+
+    // Final guaranteed cleanup after all 3 beeps complete
+    const totalDoneMs = baseDelay + 2 * spacingMs + Math.ceil(profile.dur * 1000) + 120;
+    const cleanupTimer = window.setTimeout(() => {
+      stopStationAlarm(channelKey);
+    }, totalDoneMs);
+    channel.timers.push(cleanupTimer);
+  } catch {
+    // Never let audio playback errors disrupt timers or checkout
+  }
 }
 
 export function playEndAlarm(type: AlarmSoundType = 'whistle'): void {
-  const bus = getAudioBus();
-  if (!bus) return;
-  const { ctx, out } = bus;
-  const now = ctx.currentTime;
-
-  if (type === 'whistle') {
-    // High-power stadium referee whistle: crisp dual-pea trill + breath hiss across 3 blasts
-    [
-      { offset: 0, dur: 0.28 },
-      { offset: 0.36, dur: 0.28 },
-      { offset: 0.74, dur: 0.85 },
-    ].forEach(({ offset, dur }) => {
-      const osc1 = ctx.createOscillator();
-      const osc2 = ctx.createOscillator();
-      const lfo = ctx.createOscillator();
-      const lfoGain = ctx.createGain();
-      const gain = ctx.createGain();
-
-      osc1.type = 'sine';
-      osc1.frequency.setValueAtTime(2820, now + offset);
-      osc2.type = 'triangle';
-      osc2.frequency.setValueAtTime(3160, now + offset);
-
-      lfo.frequency.setValueAtTime(46, now + offset);
-      lfoGain.gain.setValueAtTime(220, now + offset);
-      lfo.connect(lfoGain);
-      lfoGain.connect(osc1.frequency);
-      lfoGain.connect(osc2.frequency);
-
-      gain.gain.setValueAtTime(0.001, now + offset);
-      gain.gain.exponentialRampToValueAtTime(0.95, now + offset + 0.015);
-      gain.gain.setValueAtTime(0.9, now + offset + dur * 0.78);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + offset + dur);
-
-      osc1.connect(gain);
-      osc2.connect(gain);
-      gain.connect(out);
-
-      osc1.start(now + offset);
-      osc2.start(now + offset);
-      lfo.start(now + offset);
-      osc1.stop(now + offset + dur + 0.02);
-      osc2.stop(now + offset + dur + 0.02);
-      lfo.stop(now + offset + dur + 0.02);
-
-      playFilteredNoiseBurst(ctx, out, {
-        start: now + offset,
-        dur,
-        centerFreq: 3100,
-        q: 3.2,
-        gainPeak: 0.38,
-      });
-    });
-    return;
-  }
-
-  if (type === 'stadium') {
-    // Roaring triple stadium airhorn with bright upper brass harmonics (cuts through room noise)
-    [
-      { offset: 0, dur: 0.34 },
-      { offset: 0.42, dur: 0.34 },
-      { offset: 0.84, dur: 0.92 },
-    ].forEach(({ offset, dur }) => {
-      [466.16, 587.33, 932.33, 1174.66, 1396.91].forEach((freq, idx) => {
-        playTone(ctx, out, {
-          freq,
-          start: now + offset,
-          dur,
-          type: 'sawtooth',
-          gainPeak: idx < 3 ? 0.5 : 0.35,
-        });
-      });
-    });
-    return;
-  }
-
-  if (type === 'champions') {
-    // Bold stadium trumpet victory fanfare with octave doubling
-    const melody = [
-      { freq: 523.25, offset: 0, dur: 0.18 },
-      { freq: 659.25, offset: 0.19, dur: 0.18 },
-      { freq: 783.99, offset: 0.38, dur: 0.18 },
-      { freq: 1046.5, offset: 0.58, dur: 0.36 },
-      { freq: 1318.51, offset: 0.98, dur: 0.72 },
-    ];
-    melody.forEach((n) => {
-      playTone(ctx, out, {
-        freq: n.freq,
-        start: now + n.offset,
-        dur: n.dur,
-        type: 'sawtooth',
-        gainPeak: 0.58,
-      });
-      playTone(ctx, out, {
-        freq: n.freq * 2,
-        start: now + n.offset,
-        dur: n.dur,
-        type: 'triangle',
-        gainPeak: 0.44,
-      });
-    });
-    return;
-  }
-
-  if (type === 'goal') {
-    // Goal celebration brass blast + final referee double-whistle
-    [392, 493.88, 587.33, 783.99, 1174.66].forEach((freq) => {
-      playTone(ctx, out, {
-        freq,
-        start: now,
-        dur: 0.85,
-        type: 'sawtooth',
-        gainPeak: 0.48,
-      });
-    });
-    [0.92, 1.24].forEach((offset, idx) => {
-      playTone(ctx, out, {
-        freq: 2780,
-        start: now + offset,
-        dur: idx === 1 ? 0.55 : 0.24,
-        type: 'sine',
-        gainPeak: 0.95,
-      });
-      playFilteredNoiseBurst(ctx, out, {
-        start: now + offset,
-        dur: idx === 1 ? 0.55 : 0.24,
-        centerFreq: 2950,
-        q: 3.5,
-        gainPeak: 0.34,
-      });
-    });
-    return;
-  }
-
-  if (type === 'bell') {
-    // Loud boxing-ring / reception brass bell (4 piercing metallic strikes)
-    [0, 0.26, 0.52, 0.78].forEach((offset, strikeIdx) => {
-      const dur = strikeIdx === 3 ? 0.95 : 0.45;
-      [1244.5, 2489, 3322, 4186].forEach((freq, i) => {
-        playTone(ctx, out, {
-          freq,
-          start: now + offset,
-          dur,
-          type: i % 2 === 0 ? 'triangle' : 'sine',
-          gainPeak: i === 0 ? 0.95 : 0.55,
-        });
-      });
-    });
-    return;
-  }
-
-  if (type === 'arcade') {
-    // Loud crisp retro arcade fanfare arpeggio + octave sustain
-    const notes = [523.25, 659.25, 783.99, 1046.5, 1318.51, 1567.98, 2093.0];
-    notes.forEach((freq, idx) => {
-      const isLast = idx === notes.length - 1;
-      playTone(ctx, out, {
-        freq,
-        start: now + idx * 0.1,
-        dur: isLast ? 0.75 : 0.11,
-        type: 'square',
-        gainPeak: 0.54,
-      });
-      playTone(ctx, out, {
-        freq: freq * 0.5,
-        start: now + idx * 0.1,
-        dur: isLast ? 0.75 : 0.11,
-        type: 'sawtooth',
-        gainPeak: 0.32,
-      });
-    });
-    return;
-  }
-
-  if (type === 'gong') {
-    // Heavy match-end gong with bright shimmering bronze partials for small speakers
-    [261.63, 392, 523.25, 783.99, 1046.5, 1567.98, 2217.46].forEach((freq, idx) => {
-      playTone(ctx, out, {
-        freq,
-        endFreq: freq * 0.97,
-        start: now,
-        dur: 1.65,
-        type: idx % 2 === 0 ? 'sawtooth' : 'triangle',
-        gainPeak: idx < 3 ? 0.65 : 0.42,
-      });
-    });
-    return;
-  }
-
-  if (type === 'siren') {
-    // High-visibility dual-tone alert siren (loud across any shop floor)
-    const pattern = [1480, 960, 1480, 960, 1480, 960, 1480, 960];
-    pattern.forEach((freq, idx) => {
-      playTone(ctx, out, {
-        freq,
-        start: now + idx * 0.16,
-        dur: 0.15,
-        type: 'sawtooth',
-        gainPeak: 0.72,
-      });
-      playTone(ctx, out, {
-        freq: freq * 1.5,
-        start: now + idx * 0.16,
-        dur: 0.15,
-        type: 'square',
-        gainPeak: 0.34,
-      });
-    });
-    return;
-  }
-
-  if (type === 'sonar') {
-    // High-clarity 4-ping resonant radar alert
-    [0, 0.34, 0.68, 1.02].forEach((offset) => {
-      playTone(ctx, out, {
-        freq: 1567.98,
-        start: now + offset,
-        dur: 0.34,
-        type: 'sine',
-        gainPeak: 0.98,
-      });
-      playTone(ctx, out, {
-        freq: 3135.96,
-        start: now + offset,
-        dur: 0.24,
-        type: 'triangle',
-        gainPeak: 0.56,
-      });
-    });
-    return;
-  }
-
-  // 'chime': loud crystal announcement chime
-  [783.99, 987.77, 1174.66, 1567.98, 2349.32].forEach((freq, idx) => {
-    playTone(ctx, out, {
-      freq,
-      start: now + idx * 0.15,
-      dur: idx === 4 ? 0.75 : 0.36,
-      type: 'triangle',
-      gainPeak: 0.88,
-    });
-    playTone(ctx, out, {
-      freq: freq * 2,
-      start: now + idx * 0.15,
-      dur: idx === 4 ? 0.6 : 0.24,
-      type: 'sine',
-      gainPeak: 0.42,
-    });
-  });
+  playShortEndAlarm('preview', type, 0);
 }
 
 export function playActionChime(type: 'start' | 'checkout' | 'alert' = 'start'): void {
+  try {
   const bus = getAudioBus();
   if (!bus) return;
   const { ctx, out } = bus;
@@ -441,30 +358,48 @@ export function playActionChime(type: 'start' | 'checkout' | 'alert' = 'start'):
       gainPeak: 0.52,
     });
   });
+  } catch {
+    // Never let audio playback errors disrupt checkout or station controls
+  }
 }
 
 export function playWarningBeep(): void {
-  const bus = getAudioBus();
-  if (!bus) return;
-  const { ctx, out } = bus;
-  const now = ctx.currentTime;
+  try {
+    const ctx = getAlarmAudioContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
 
-  [0, 0.24, 0.48].forEach((offset) => {
-    playTone(ctx, out, {
-      freq: 1760,
-      start: now + offset,
-      dur: 0.16,
-      type: 'square',
-      gainPeak: 0.72,
+    [0, 0.26].forEach((offset) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1046.5, now + offset);
+
+      gain.gain.setValueAtTime(0.0001, now + offset);
+      gain.gain.exponentialRampToValueAtTime(0.16, now + offset + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.14);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.onended = () => {
+        try {
+          osc.disconnect();
+        } catch {
+          // Ignore
+        }
+        try {
+          gain.disconnect();
+        } catch {
+          // Ignore
+        }
+        scheduleAlarmContextSuspendIfIdle();
+      };
+      osc.start(now + offset);
+      osc.stop(now + offset + 0.16);
     });
-    playTone(ctx, out, {
-      freq: 2640,
-      start: now + offset,
-      dur: 0.14,
-      type: 'triangle',
-      gainPeak: 0.45,
-    });
-  });
+  } catch {
+    // Never let audio playback errors disrupt timer warnings
+  }
 }
 
 // --- Persian Voice Announcements (Web Speech API / fa-IR, male/female/custom voice + repeat mode) ---
@@ -845,7 +780,8 @@ export function announceTimeEnded(
     : `تایم میز ${numWord} تمام شده است.`;
   const isAlarmRepeat = prefs?.repeatMode === 'alarm';
   return speakPersianAnnouncement(text, {
-    delayMs: 480,
+    // Start cleanly after the 3 short gentle end beeps (~1.05s) complete
+    delayMs: 1250,
     gender: prefs?.gender,
     voiceName: prefs?.voiceName,
     repeatCount: isAlarmRepeat ? 3 : 1,

@@ -10,6 +10,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   query,
@@ -37,8 +38,8 @@ import {
   Palette,
   Settings,
   ShieldAlert,
+  Sparkles,
   Sun,
-  Wallet,
   WifiOff,
   X,
   Zap,
@@ -90,8 +91,10 @@ import {
   type RoundingMode,
   type RoundingStep,
   type SessionMode,
+  type SharedAiEventRecord,
   type ShiftClosingRecord,
   type ShopSettings,
+  type StationColorMap,
   type StationState,
   type SurfaceThemeId,
   type TournamentMatch,
@@ -101,8 +104,11 @@ import {
   type WaitlistEntry,
 } from './types/gamenet';
 import {
+  formatDurationHMS,
   formatToman,
   getJalaliStamp,
+  normalizeJalaliDateInput,
+  normalizeJalaliTimeInput,
   toEnglishDigits,
 } from './utils/jalali';
 import {
@@ -117,14 +123,17 @@ import {
   isValidRoundingStep,
   isValidStationTitleSize,
   isValidUiFontEn,
+  extractValidStationColorOverrides,
   isValidUiFontFa,
   migrateRatesAndFont,
   normalizeBackgroundId,
   persistAllDomainsDual,
   persistDualJson,
   persistDualString,
+  persistStationColorsLocal,
   readAllIndexedDb,
   readLocalJson,
+  readSavedStationColorsLocal,
   safeSetLocalStorage,
   sanitizeAlerts,
   sanitizeBankCards,
@@ -156,8 +165,9 @@ import {
   cancelPendingVoiceRepeats,
   isAudioAndSpeechUnlocked,
   playActionChime,
-  playEndAlarm,
+  playShortEndAlarm,
   playWarningBeep,
+  stopStationAlarm,
   unlockAudioAndSpeech,
 } from './utils/sound';
 import { getContrastTextColor, hexToRgba } from './utils/theme';
@@ -198,6 +208,7 @@ import {
   summarizeCartItems,
 } from './components/BuffetFloatingCart';
 import { DailyRevenueCard } from './components/DailyRevenueCard';
+import { AiRobotAvatar, type AiAvatarMood } from './components/AiRobotAvatar';
 
 const CheckoutModal = lazy(() =>
   import('./components/CheckoutModal').then((m) => ({ default: m.CheckoutModal })),
@@ -222,13 +233,13 @@ const TransferStationModal = lazy(() =>
     default: m.TransferStationModal,
   })),
 );
+const AiAssistantPanel = lazy(() =>
+  import('./components/AiAssistantPanel').then((m) => ({
+    default: m.AiAssistantPanel,
+  })),
+);
 const ToolsHubModal = lazy(() =>
   import('./components/ToolsHubModal').then((m) => ({ default: m.ToolsHubModal })),
-);
-const CreditAccountsModal = lazy(() =>
-  import('./components/CreditAccountsModal').then((m) => ({
-    default: m.CreditAccountsModal,
-  })),
 );
 
 function detectInitialLiteMode(): boolean {
@@ -281,20 +292,44 @@ function serializeCoPlayerPayload(cp?: CoPlayerState) {
  * calculates live countdowns locally from startTimeMs/targetEndTimeMs/pausedAtMs.
  */
 function buildFirestoreStationDocPayload(ownerId: string, nextStation: StationState) {
+  const safeStart = Math.max(0, Math.round(Number(nextStation.startTimeMs) || 0));
+  const safeEnd = Math.max(0, Math.round(Number(nextStation.targetEndTimeMs) || 0));
+  const safeDur = Math.max(
+    0,
+    Math.min(
+      SCHEMA_LIMITS.MAX_DURATION_MIN,
+      Math.round(Number(nextStation.durationMinutes) || 0),
+    ),
+  );
+  const safePausedAt = Math.max(0, Math.round(Number(nextStation.pausedAtMs) || 0));
+  const safeAccumPaused = Math.max(
+    0,
+    Math.round(Number(nextStation.accumulatedPausedMs) || 0),
+  );
+  const rawCtrl = Number(nextStation.controllers);
+  const safeControllers: ControllerCount =
+    rawCtrl === 1 || rawCtrl === 3 || rawCtrl === 4 ? rawCtrl : 2;
+
   return {
     ownerId,
     stationNumber: nextStation.stationNumber,
-    status: nextStation.status,
-    mode: nextStation.mode,
-    controllers: nextStation.controllers,
-    startTimeMs: nextStation.startTimeMs,
-    targetEndTimeMs: nextStation.targetEndTimeMs,
-    durationMinutes: nextStation.durationMinutes,
-    isPaused: nextStation.isPaused,
-    pausedAtMs: nextStation.pausedAtMs,
-    accumulatedPausedMs: nextStation.accumulatedPausedMs,
+    status:
+      nextStation.status === 'running' || nextStation.status === 'alarm'
+        ? nextStation.status
+        : 'idle',
+    mode: nextStation.mode === 'open' ? 'open' : 'timed',
+    controllers: safeControllers,
+    startTimeMs: safeStart,
+    targetEndTimeMs: safeEnd,
+    durationMinutes: safeDur,
+    isPaused: Boolean(nextStation.isPaused),
+    pausedAtMs: safePausedAt,
+    accumulatedPausedMs: safeAccumPaused,
     alarmSound: nextStation.alarmSound,
-    customerName: nextStation.customerName.slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX),
+    customerName: String(nextStation.customerName || '').slice(
+      0,
+      SCHEMA_LIMITS.CUSTOMER_NAME_MAX,
+    ),
     roundingMode: isValidRoundingMode(nextStation.roundingMode)
       ? nextStation.roundingMode
       : 'none',
@@ -479,7 +514,11 @@ export default function App() {
   const [showThemePicker, setShowThemePicker] = useState<boolean>(false);
   const [showSyncModal, setShowSyncModal] = useState<boolean>(false);
   const [showToolsModal, setShowToolsModal] = useState<boolean>(false);
-  const [showCreditModal, setShowCreditModal] = useState<boolean>(false);
+  const [showAiModal, setShowAiModal] = useState<boolean>(false);
+  const [aiRefreshing, setAiRefreshing] = useState<boolean>(false);
+  const [aiMood, setAiMood] = useState<AiAvatarMood>('idle');
+  const [aiLastSyncedLabel, setAiLastSyncedLabel] = useState<string>('');
+  const aiOpenTimerRef = useRef<number | null>(null);
   const [localDeviceId] = useState<string>(() => getOrCreateLocalDeviceId());
   const [localDeviceLabel, setLocalDeviceLabel] = useState<string>(() =>
     getOrDetectDeviceLabel(),
@@ -497,9 +536,16 @@ export default function App() {
     return '';
   });
 
-  const [settings, setSettings] = useState<ShopSettings>(() =>
-    sanitizeSettings(readLocalJson(LOCAL_KEYS.SETTINGS, DEFAULT_SHOP_SETTINGS)),
-  );
+  const [settings, setSettings] = useState<ShopSettings>(() => {
+    const base = sanitizeSettings(
+      readLocalJson(LOCAL_KEYS.SETTINGS, DEFAULT_SHOP_SETTINGS),
+    );
+    const savedColors = readSavedStationColorsLocal();
+    return {
+      ...base,
+      stationColors: sanitizeStationColors(savedColors, base.stationColors),
+    };
+  });
   const [customBgImage, setCustomBgImage] = useState<string>(() => {
     if (typeof window === 'undefined') return '';
     try {
@@ -517,6 +563,13 @@ export default function App() {
   const [debtors, setDebtors] = useState<DebtorRecord[]>(() =>
     sanitizeDebtors(readLocalJson(LOCAL_KEYS.DEBTORS, [])),
   );
+  const [sharedAiEvents, setSharedAiEvents] = useState<SharedAiEventRecord[]>(() => {
+    const raw = readLocalJson<unknown[]>(LOCAL_KEYS.SHARED_AI_EVENTS, []);
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((item): item is SharedAiEventRecord => Boolean(item && typeof item === 'object' && 'id' in item))
+      .slice(0, 60);
+  });
   const [alerts, setAlerts] = useState<ActivityAlert[]>(() =>
     sanitizeAlerts(readLocalJson(LOCAL_KEYS.ALERTS, [])),
   );
@@ -578,6 +631,10 @@ export default function App() {
   } | null>(null);
   const lastAlarmPingRef = useRef<Record<number, number>>({});
   const fiveMinBeepRef = useRef<Record<string, boolean>>({});
+  const endAlarmPlayedRef = useRef<Record<string, boolean>>({});
+  const lastStationWriteAtRef = useRef<Record<number, number>>({});
+  const lastDebtorsWriteAtRef = useRef<number>(0);
+  const checkoutInFlightRef = useRef<Set<number>>(new Set());
   const voiceAnnouncedRef = useRef<Record<string, number>>((() => {
     try {
       const raw = localStorage.getItem(LOCAL_KEYS.VOICE_ANNOUNCED_FLAGS);
@@ -637,6 +694,7 @@ export default function App() {
   const stationsRef = useRef<StationState[]>(stations);
   const transactionsRef = useRef<TransactionRecord[]>(transactions);
   const debtorsRef = useRef<DebtorRecord[]>(debtors);
+  const sharedAiEventsRef = useRef<SharedAiEventRecord[]>(sharedAiEvents);
   const alertsRef = useRef<ActivityAlert[]>(alerts);
   const waitlistRef = useRef<WaitlistEntry[]>(waitlist);
   const customersRef = useRef<CustomerRecord[]>(customers);
@@ -692,6 +750,15 @@ export default function App() {
   const initialAlertsLoadedRef = useRef<boolean>(false);
   const seenAlertIdsRef = useRef<Set<string>>(new Set());
   const listenerAttachedAtRef = useRef<number>(Date.now());
+  const lastSettingsWriteAtRef = useRef<number>(0);
+  const inFlightSettingsWriteCountRef = useRef<number>(0);
+  const lastStationColorWriteAtRef = useRef<Record<'1' | '2' | '3' | '4', number>>({
+    '1': 0,
+    '2': 0,
+    '3': 0,
+    '4': 0,
+  });
+  const syncedMissingColorsToCloudRef = useRef<string | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('lite-mode', liteMode);
@@ -768,10 +835,36 @@ export default function App() {
         }
       };
 
+      const idbSavedColors = extractValidStationColorOverrides(
+        idb[LOCAL_KEYS.STATION_COLORS],
+      );
       if (missingInLs(LOCAL_KEYS.SETTINGS) && idb[LOCAL_KEYS.SETTINGS] !== undefined) {
-        const recovered = sanitizeSettings(idb[LOCAL_KEYS.SETTINGS]);
+        const recoveredRaw = sanitizeSettings(idb[LOCAL_KEYS.SETTINGS]);
+        const currentSavedColors = readSavedStationColorsLocal();
+        const mergedColors = sanitizeStationColors(
+          currentSavedColors,
+          sanitizeStationColors(idbSavedColors, recoveredRaw.stationColors),
+        );
+        const recovered: ShopSettings = { ...recoveredRaw, stationColors: mergedColors };
+        settingsRef.current = recovered;
         setSettings(recovered);
         safeSetLocalStorage(LOCAL_KEYS.SETTINGS, JSON.stringify(recovered));
+        if (Object.keys(idbSavedColors).length > 0 || Object.keys(currentSavedColors).length > 0) {
+          safeSetLocalStorage(LOCAL_KEYS.STATION_COLORS, JSON.stringify(mergedColors));
+        }
+      } else if (missingInLs(LOCAL_KEYS.STATION_COLORS) && Object.keys(idbSavedColors).length > 0) {
+        const mergedColors = sanitizeStationColors(
+          idbSavedColors,
+          settingsRef.current.stationColors,
+        );
+        const nextWithColors: ShopSettings = {
+          ...settingsRef.current,
+          stationColors: mergedColors,
+        };
+        settingsRef.current = nextWithColors;
+        setSettings(nextWithColors);
+        safeSetLocalStorage(LOCAL_KEYS.SETTINGS, JSON.stringify(nextWithColors));
+        safeSetLocalStorage(LOCAL_KEYS.STATION_COLORS, JSON.stringify(mergedColors));
       }
       if (missingInLs(LOCAL_KEYS.STATIONS) && idb[LOCAL_KEYS.STATIONS] !== undefined) {
         const recovered = sanitizeStations(idb[LOCAL_KEYS.STATIONS]);
@@ -1276,7 +1369,29 @@ export default function App() {
                 ),
               ),
             ),
-            stationColors: sanitizeStationColors(d.stationColors),
+            stationColors: (() => {
+              const nowTs = Date.now();
+              const localSaved = readSavedStationColorsLocal();
+              const localCurrent = settingsRef.current.stationColors || DEFAULT_STATION_COLORS;
+              const remoteOverrides = extractValidStationColorOverrides(
+                d.stationColors ?? d.deviceColors,
+              );
+              const resolved: StationColorMap = { ...DEFAULT_STATION_COLORS };
+              for (const k of ['1', '2', '3', '4'] as const) {
+                const recentlyEdited =
+                  nowTs - (lastStationColorWriteAtRef.current[k] || 0) < 10000;
+                if (recentlyEdited) {
+                  resolved[k] = sanitizeColorHex(localCurrent[k], DEFAULT_STATION_COLORS[k]);
+                } else if (remoteOverrides[k]) {
+                  resolved[k] = remoteOverrides[k]!;
+                } else if (localSaved[k]) {
+                  resolved[k] = localSaved[k]!;
+                } else {
+                  resolved[k] = sanitizeColorHex(localCurrent[k], DEFAULT_STATION_COLORS[k]);
+                }
+              }
+              return resolved;
+            })(),
             stationTitleSize: isValidStationTitleSize(d.stationTitleSize)
               ? d.stationTitleSize
               : DEFAULT_SHOP_SETTINGS.stationTitleSize || 'lg',
@@ -1284,15 +1399,47 @@ export default function App() {
             debtorSyncEnabled: Boolean(d.debtorSyncEnabled ?? false),
             debtorWebhookUrl: sanitizeWebhookUrl(d.debtorWebhookUrl),
           };
-          if (hasPendingDebouncedWrite('settings')) {
+          const elapsedSinceWrite = Date.now() - lastSettingsWriteAtRef.current;
+          if (
+            hasPendingDebouncedWrite('settings') ||
+            inFlightSettingsWriteCountRef.current > 0 ||
+            (snap.metadata.fromCache && elapsedSinceWrite < 15000) ||
+            elapsedSinceWrite < 3000
+          ) {
             return;
           }
+          const resolvedStationColors: StationColorMap = sanitizeStationColors(
+            nextSettings.stationColors,
+          );
+          const remoteOverrides = extractValidStationColorOverrides(
+            d.stationColors ?? d.deviceColors,
+          );
+          const remoteMissingColors =
+            Object.keys(remoteOverrides).length < 4 &&
+            Object.keys(readSavedStationColorsLocal()).length > 0;
+          const colorsChangedFromRef = (['1', '2', '3', '4'] as const).some(
+            (k) =>
+              (settingsRef.current.stationColors?.[k] || '').toLowerCase() !==
+              resolvedStationColors[k].toLowerCase(),
+          );
           settingsRef.current = nextSettings;
           setSettings(nextSettings);
+          if (colorsChangedFromRef && Object.keys(remoteOverrides).length > 0) {
+            persistStationColorsLocal(resolvedStationColors);
+          }
 
           const hasLegacyAnimBg =
             typeof d.backgroundId === 'string' && d.backgroundId.startsWith('anim-');
-          if ((migrated.ratesMigrated || hasLegacyAnimBg) && activeWorkspaceId === uid) {
+          const needsColorBackfill =
+            remoteMissingColors &&
+            syncedMissingColorsToCloudRef.current !== activeWorkspaceId;
+          if (
+            (migrated.ratesMigrated || hasLegacyAnimBg || needsColorBackfill) &&
+            activeWorkspaceId === uid
+          ) {
+            if (needsColorBackfill) {
+              syncedMissingColorsToCloudRef.current = activeWorkspaceId;
+            }
             void setDoc(
               doc(db, 'workspaces', activeWorkspaceId, 'config', 'settings'),
               buildFirestoreSettingsPayload(activeWorkspaceId, nextSettings),
@@ -1381,8 +1528,16 @@ export default function App() {
           return;
         }
         const currentLocal = stationsRef.current;
+        const snapshotNow = Date.now();
         for (const num of [1, 2, 3, 4] as const) {
-          if (hasPendingDebouncedWrite(`station:${num}`)) {
+          const lastWriteAt = lastStationWriteAtRef.current[num] || 0;
+          const elapsedSinceWrite = snapshotNow - lastWriteAt;
+          const protectLocal =
+            hasPendingDebouncedWrite(`station:${num}`) ||
+            (snap.metadata.fromCache && elapsedSinceWrite < 5000) ||
+            (snap.metadata.hasPendingWrites && elapsedSinceWrite < 3000) ||
+            elapsedSinceWrite < 1500;
+          if (protectLocal) {
             const localSt = currentLocal.find((s) => s.stationNumber === num);
             if (localSt) base[num - 1] = localSt;
           }
@@ -1495,6 +1650,16 @@ export default function App() {
             `${a.jalaliDate} ${a.jalaliTime}`,
           ),
         );
+        const elapsedSinceDebtorsWrite = Date.now() - lastDebtorsWriteAtRef.current;
+        if (
+          (snap.metadata.fromCache && list.length === 0 && debtorsRef.current.length > 0) ||
+          (snap.metadata.fromCache && elapsedSinceDebtorsWrite < 5000) ||
+          (snap.metadata.hasPendingWrites && elapsedSinceDebtorsWrite < 3000) ||
+          elapsedSinceDebtorsWrite < 1500
+        ) {
+          return;
+        }
+        debtorsRef.current = list;
         setDebtors(list);
       },
       (err) => {
@@ -1815,6 +1980,158 @@ export default function App() {
       },
     );
 
+    const sharedDebtorsPath = 'shared_debtors';
+    const sharedDebtorsQuery = query(
+      collection(db, 'shared_debtors'),
+      where('ownerId', '==', activeWorkspaceId),
+      limit(200),
+    );
+    const unsubSharedDebtors = onSnapshot(
+      sharedDebtorsQuery,
+      { includeMetadataChanges: true },
+      (snap) => {
+        const elapsedSinceDebtorsWrite = Date.now() - lastDebtorsWriteAtRef.current;
+        if (
+          (snap.metadata.fromCache && snap.docs.length === 0 && debtorsRef.current.length > 0) ||
+          (snap.metadata.fromCache && elapsedSinceDebtorsWrite < 5000) ||
+          elapsedSinceDebtorsWrite < 1500
+        ) {
+          return;
+        }
+        if (snap.docs.length === 0) return;
+        const incomingById = new Map<string, DebtorRecord>();
+        for (const docSnap of snap.docs) {
+          const d = docSnap.data();
+          const lastUpdatedBy =
+            typeof d.lastUpdatedBy === 'string' ? d.lastUpdatedBy.slice(0, 64) : undefined;
+          // Prevent echoing our own recent writes back as external updates
+          if (lastUpdatedBy === 'mrfifa' && elapsedSinceDebtorsWrite < 5000) {
+            continue;
+          }
+          const rec: DebtorRecord = {
+            id: docSnap.id,
+            firstName: String(d.firstName || 'مشتری'),
+            lastName: String(d.lastName || ''),
+            phone: String(d.phone || ''),
+            amount: Number(d.amount) || 0,
+            originalAmount: Number(d.originalAmount) || 0,
+            stationNumber: (Number(d.stationNumber) || 0) as 0 | 1 | 2 | 3 | 4,
+            jalaliDate: String(d.jalaliDate || ''),
+            jalaliTime: String(d.jalaliTime || ''),
+            status: d.status === 'paid' || d.status === 'partial' ? d.status : 'unpaid',
+            note: String(d.note || ''),
+            dueDate: typeof d.dueDate === 'string' && d.dueDate ? d.dueDate.slice(0, 16) : undefined,
+            sourceProgram: d.sourceProgram === 'debtor_ledger' ? 'debtor_ledger' : 'mrfifa',
+            lastUpdatedBy,
+            durationSeconds:
+              typeof d.durationSeconds === 'number' && Number.isFinite(d.durationSeconds)
+                ? Math.max(0, Math.round(d.durationSeconds))
+                : undefined,
+            settledMethod:
+              d.settledMethod === 'cash' ||
+              d.settledMethod === 'pos' ||
+              d.settledMethod === 'card_to_card'
+                ? d.settledMethod
+                : undefined,
+            settledCardId:
+              typeof d.settledCardId === 'string' && d.settledCardId
+                ? d.settledCardId.slice(0, 64)
+                : undefined,
+            settledRef:
+              typeof d.settledRef === 'string' && d.settledRef
+                ? d.settledRef.slice(0, SCHEMA_LIMITS.POS_REF_MAX)
+                : undefined,
+          };
+          incomingById.set(rec.id, rec);
+        }
+        if (incomingById.size === 0) return;
+        const mergedMap = new Map<string, DebtorRecord>();
+        for (const existing of debtorsRef.current) {
+          mergedMap.set(existing.id, existing);
+        }
+        let changed = false;
+        for (const [id, rec] of incomingById.entries()) {
+          const prev = mergedMap.get(id);
+          if (
+            !prev ||
+            prev.amount !== rec.amount ||
+            prev.originalAmount !== rec.originalAmount ||
+            prev.status !== rec.status ||
+            prev.firstName !== rec.firstName ||
+            prev.lastName !== rec.lastName ||
+            prev.phone !== rec.phone ||
+            prev.note !== rec.note ||
+            prev.jalaliDate !== rec.jalaliDate ||
+            prev.jalaliTime !== rec.jalaliTime ||
+            prev.dueDate !== rec.dueDate ||
+            prev.lastUpdatedBy !== rec.lastUpdatedBy
+          ) {
+            mergedMap.set(id, rec);
+            changed = true;
+          }
+        }
+        if (changed) {
+          const merged = Array.from(mergedMap.values()).sort((a, b) =>
+            `${b.jalaliDate} ${b.jalaliTime}`.localeCompare(
+              `${a.jalaliDate} ${a.jalaliTime}`,
+            ),
+          );
+          debtorsRef.current = merged;
+          setDebtors(merged);
+          persistDualJson(LOCAL_KEYS.DEBTORS, merged);
+        }
+      },
+      (err) => {
+        if (isTransientNetworkError(err)) return;
+        try {
+          handleFirestoreError(err, OperationType.LIST, sharedDebtorsPath);
+        } catch {
+          // already logged
+        }
+      },
+    );
+
+    const sharedEventsPath = 'shared_ai_events';
+    const sharedEventsQuery = query(
+      collection(db, 'shared_ai_events'),
+      where('ownerId', '==', activeWorkspaceId),
+      limit(60),
+    );
+    const unsubSharedEvents = onSnapshot(
+      sharedEventsQuery,
+      (snap) => {
+        const list: SharedAiEventRecord[] = snap.docs.map((docSnap) => {
+          const e = docSnap.data();
+          const ts = e.createdAt as { toMillis?: () => number } | undefined;
+          const payloadStr =
+            typeof e.payload === 'string'
+              ? e.payload
+              : JSON.stringify(e.payload ?? {});
+          return {
+            id: docSnap.id,
+            type: String(e.type || ''),
+            payload: payloadStr.slice(0, 4000),
+            sourceProgram:
+              e.sourceProgram === 'debtor_ledger' ? 'debtor_ledger' : 'mrfifa',
+            createdAtMs:
+              ts && typeof ts.toMillis === 'function' ? ts.toMillis() : Date.now(),
+          };
+        });
+        list.sort((a, b) => b.createdAtMs - a.createdAtMs);
+        sharedAiEventsRef.current = list;
+        setSharedAiEvents(list);
+        persistDualJson(LOCAL_KEYS.SHARED_AI_EVENTS, list.slice(0, 60));
+      },
+      (err) => {
+        if (isTransientNetworkError(err)) return;
+        try {
+          handleFirestoreError(err, OperationType.LIST, sharedEventsPath);
+        } catch {
+          // already logged
+        }
+      },
+    );
+
     return () => {
       unsubSettings();
       unsubStations();
@@ -1830,6 +2147,8 @@ export default function App() {
       unsubCreditLedger();
       unsubBuffetPrices();
       unsubDailyRevenue();
+      unsubSharedDebtors();
+      unsubSharedEvents();
     };
   }, [authReady, activeWorkspaceId, localDeviceId, recordChannelSnapshot, recordChannelError]);
 
@@ -1853,6 +2172,7 @@ export default function App() {
       const stationId = String(nextStation.stationNumber);
       const debounceKey = `station:${stationId}`;
       const path = `workspaces/${activeWorkspaceId}/stations/${stationId}`;
+      lastStationWriteAtRef.current[nextStation.stationNumber] = Date.now();
 
       const writeToCloud = async () => {
         try {
@@ -1864,14 +2184,18 @@ export default function App() {
           if (isTransientNetworkError(err)) {
             return;
           }
-          handleFirestoreError(err, OperationType.WRITE, path);
+          try {
+            handleFirestoreError(err, OperationType.WRITE, path);
+          } catch {
+            // Already formatted and logged by handleFirestoreError
+          }
         }
       };
 
       if (options?.immediate) {
         cancelDebouncedWrite(debounceKey);
         void writeToCloud().catch(() => {
-          // Error already formatted and logged by handleFirestoreError
+          // Error already handled safely above
         });
         return Promise.resolve();
       }
@@ -1922,8 +2246,16 @@ export default function App() {
             }
           }
         } else if (remMs <= 0) {
-          if (settings.soundEnabled) {
-            playEndAlarm(st.alarmSound);
+          const endAlarmKey = `p1:${st.stationNumber}:${st.startTimeMs}:${st.targetEndTimeMs}`;
+          if (!endAlarmPlayedRef.current[endAlarmKey]) {
+            endAlarmPlayedRef.current[endAlarmKey] = true;
+            if (settings.soundEnabled) {
+              playShortEndAlarm(
+                `p1:${st.stationNumber}`,
+                st.alarmSound,
+                (st.stationNumber - 1) * 90,
+              );
+            }
           }
           const voiceEndKey = `voice:end:p1:${st.startTimeMs}:${st.targetEndTimeMs}`;
           if (!nextSt.alertEndSent && !voiceAnnouncedRef.current[voiceEndKey]) {
@@ -1954,12 +2286,6 @@ export default function App() {
               coElapsedSeconds: coMetrics.elapsedSeconds,
             });
           }
-        }
-      } else if (st.status === 'alarm' && settings.soundEnabled) {
-        const lastPing = lastAlarmPingRef.current[st.stationNumber] || 0;
-        if (nowMs - lastPing >= 4500) {
-          lastAlarmPingRef.current[st.stationNumber] = nowMs;
-          playEndAlarm(st.alarmSound);
         }
       }
 
@@ -1998,8 +2324,16 @@ export default function App() {
             }
           }
         } else if (coRemMs <= 0) {
-          if (settings.soundEnabled) {
-            playEndAlarm(st.alarmSound);
+          const coEndAlarmKey = `p2:${st.stationNumber}:${cp.startTimeMs}:${cp.targetEndTimeMs}`;
+          if (!endAlarmPlayedRef.current[coEndAlarmKey]) {
+            endAlarmPlayedRef.current[coEndAlarmKey] = true;
+            if (settings.soundEnabled) {
+              playShortEndAlarm(
+                `p2:${st.stationNumber}`,
+                st.alarmSound,
+                (st.stationNumber - 1) * 90 + 60,
+              );
+            }
           }
           const coVoiceEndKey = `voice:end:p2:${cp.startTimeMs}:${cp.targetEndTimeMs}`;
           let nextCpAlertEnd = Boolean(cp.alertEndSent);
@@ -2019,12 +2353,6 @@ export default function App() {
             coPlayer: { ...cp, status: 'alarm', alertEndSent: nextCpAlertEnd },
           };
           changed = true;
-        }
-      } else if (cp.status === 'alarm' && settings.soundEnabled) {
-        const lastCoPing = lastAlarmPingRef.current[100 + st.stationNumber] || 0;
-        if (nowMs - lastCoPing >= 4500) {
-          lastAlarmPingRef.current[100 + st.stationNumber] = nowMs;
-          playEndAlarm(st.alarmSound);
         }
       }
 
@@ -2093,6 +2421,422 @@ export default function App() {
     });
   };
 
+  const emitSharedAiEvent = useCallback(
+    async (type: string, payloadObj: Record<string, unknown>) => {
+      const safeType = String(type || 'ai.event').slice(0, 60);
+      const safePayload = JSON.stringify(payloadObj ?? {}).slice(0, 4000);
+      const eventId = `ev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const localRecord: SharedAiEventRecord = {
+        id: eventId,
+        type: safeType,
+        payload: safePayload,
+        sourceProgram: 'mrfifa',
+        lastUpdatedBy: 'mrfifa',
+        createdAtMs: Date.now(),
+      };
+      const nextList = [localRecord, ...sharedAiEventsRef.current].slice(0, 60);
+      sharedAiEventsRef.current = nextList;
+      setSharedAiEvents(nextList);
+      persistDualJson(LOCAL_KEYS.SHARED_AI_EVENTS, nextList);
+
+      if (!activeWorkspaceId) return;
+      try {
+        await setDoc(doc(db, 'shared_ai_events', eventId), {
+          ownerId: activeWorkspaceId,
+          type: safeType,
+          payload: safePayload,
+          sourceProgram: 'mrfifa',
+          lastUpdatedBy: 'mrfifa',
+          createdAt: serverTimestamp(),
+        });
+      } catch (err) {
+        if (!isTransientNetworkError(err)) {
+          try {
+            handleFirestoreError(err, OperationType.CREATE, `shared_ai_events/${eventId}`);
+          } catch {
+            // already logged
+          }
+        }
+      }
+    },
+    [activeWorkspaceId],
+  );
+
+  const upsertSharedDebtor = useCallback(
+    async (record: DebtorRecord) => {
+      if (!activeWorkspaceId) return;
+      const stamp = getJalaliStamp(new Date());
+      const validDate = normalizeJalaliDateInput(record.jalaliDate) || stamp.jalaliDate;
+      const validTime = normalizeJalaliTimeInput(record.jalaliTime) || stamp.jalaliTime;
+      const safeStatus =
+        record.status === 'paid' || record.status === 'partial'
+          ? record.status
+          : 'unpaid';
+      const safeSettledMethod =
+        record.settledMethod === 'cash' ||
+        record.settledMethod === 'pos' ||
+        record.settledMethod === 'card_to_card'
+          ? record.settledMethod
+          : 'none';
+      const sharedRef = doc(db, 'shared_debtors', record.id);
+      const baseFields = {
+        ownerId: activeWorkspaceId,
+        firstName: (record.firstName || 'مشتری').trim().slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX) || 'مشتری',
+        lastName: (record.lastName || '').trim().slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
+        phone: toEnglishDigits(record.phone || '').trim().slice(0, SCHEMA_LIMITS.PHONE_MAX),
+        amount: Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(record.amount) || 0))),
+        originalAmount: Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(record.originalAmount ?? record.amount) || 0))),
+        stationNumber: Math.max(0, Math.min(4, Math.round(Number(record.stationNumber) || 0))),
+        ...(record.durationSeconds && record.durationSeconds > 0
+          ? { durationSeconds: Math.min(864000, Math.round(record.durationSeconds)) }
+          : {}),
+        jalaliDate: validDate,
+        jalaliTime: validTime,
+        ...(record.dueDate ? { dueDate: record.dueDate.slice(0, 16) } : {}),
+        status: safeStatus,
+        note: (record.note || '').slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+        settledMethod: safeSettledMethod,
+        settledCardId: (record.settledCardId || '').slice(0, 64),
+        settledRef: (record.settledRef || '').slice(0, SCHEMA_LIMITS.POS_REF_MAX),
+        sourceProgram: record.sourceProgram || 'mrfifa',
+        lastUpdatedBy: 'mrfifa',
+        updatedAt: serverTimestamp(),
+      };
+      try {
+        const snap = await getDoc(sharedRef);
+        if (snap.exists()) {
+          await updateDoc(sharedRef, baseFields);
+        } else {
+          await setDoc(sharedRef, {
+            ...baseFields,
+            createdAt: serverTimestamp(),
+          });
+        }
+      } catch (err) {
+        if (!isTransientNetworkError(err)) {
+          try {
+            handleFirestoreError(err, OperationType.WRITE, `shared_debtors/${record.id}`);
+          } catch {
+            // already logged
+          }
+        }
+      }
+    },
+    [activeWorkspaceId],
+  );
+
+  const deleteSharedDebtor = useCallback(
+    async (debtorId: string) => {
+      if (!activeWorkspaceId) return;
+      try {
+        await deleteDoc(doc(db, 'shared_debtors', debtorId));
+      } catch (err) {
+        if (!isTransientNetworkError(err)) {
+          try {
+            handleFirestoreError(err, OperationType.DELETE, `shared_debtors/${debtorId}`);
+          } catch {
+            // already logged
+          }
+        }
+      }
+    },
+    [activeWorkspaceId],
+  );
+
+  const handleSyncAllDebtorsToShared = useCallback(async (): Promise<number> => {
+    if (!activeWorkspaceId) return 0;
+    const list = debtorsRef.current.slice(0, 200);
+    for (const d of list) {
+      await upsertSharedDebtor(d);
+    }
+    await emitSharedAiEvent('debtor.bulk_sync', {
+      count: list.length,
+      summary: `${list.length} پرونده بدهکار به دفتر مشترک همگام‌سازی شد`,
+    });
+    return list.length;
+  }, [activeWorkspaceId, upsertSharedDebtor, emitSharedAiEvent]);
+
+  const handleRefreshAllAndSyncShared = useCallback(async () => {
+    setAiRefreshing(true);
+    try {
+      // 1) Immediately reload fresh state from LocalStorage
+      const lsStations = sanitizeStations(
+        readLocalJson(LOCAL_KEYS.STATIONS, stationsRef.current),
+      );
+      const lsTransactions = sanitizeTransactions(
+        readLocalJson(LOCAL_KEYS.TRANSACTIONS, transactionsRef.current),
+      );
+      const lsDebtors = sanitizeDebtors(
+        readLocalJson(LOCAL_KEYS.DEBTORS, debtorsRef.current),
+      );
+      const lsExpenses = sanitizeExpenses(
+        readLocalJson(LOCAL_KEYS.EXPENSES, []),
+      );
+      const lsOverrides = sanitizeDailyRevenueOverrides(
+        readLocalJson(LOCAL_KEYS.DAILY_REVENUE_OVERRIDES, dailyRevenueOverridesRef.current),
+      );
+      const lsShiftClosings = sanitizeShiftClosings(
+        readLocalJson(LOCAL_KEYS.SHIFT_CLOSINGS, []),
+      );
+      const lsEventsRaw = readLocalJson<unknown[]>(LOCAL_KEYS.SHARED_AI_EVENTS, []);
+      if (Array.isArray(lsEventsRaw) && lsEventsRaw.length > 0) {
+        const cleanLsEvents = lsEventsRaw
+          .filter(
+            (item): item is SharedAiEventRecord =>
+              Boolean(item && typeof item === 'object' && 'id' in item),
+          )
+          .slice(0, 60);
+        sharedAiEventsRef.current = cleanLsEvents;
+        setSharedAiEvents(cleanLsEvents);
+      }
+      if (lsStations.length === 4) {
+        stationsRef.current = lsStations;
+        setStations(lsStations);
+      }
+      if (lsTransactions.length >= transactionsRef.current.length) {
+        transactionsRef.current = lsTransactions;
+        setTransactions(lsTransactions);
+      }
+      if (lsDebtors.length > 0 && debtorsRef.current.length === 0) {
+        debtorsRef.current = lsDebtors;
+        setDebtors(lsDebtors);
+      }
+      if (lsExpenses.length > 0) setExpenses(lsExpenses);
+      if (lsShiftClosings.length > 0) setShiftClosings(lsShiftClosings);
+      if (Object.keys(lsOverrides).length > 0) {
+        dailyRevenueOverridesRef.current = lsOverrides;
+        setDailyRevenueOverrides(lsOverrides);
+      }
+
+      // 2) Pull latest data from Firestore + shared_debtors + shared_ai_events
+      if (activeWorkspaceId && isOnline) {
+        const [
+          txSnap,
+          debSnap,
+          sharedDebSnap,
+          expSnap,
+          revSnap,
+          evSnap,
+        ] = await Promise.all([
+          getDocs(
+            query(
+              collection(db, 'workspaces', activeWorkspaceId, 'transactions'),
+              where('ownerId', '==', activeWorkspaceId),
+              limit(250),
+            ),
+          ).catch(() => null),
+          getDocs(
+            query(
+              collection(db, 'workspaces', activeWorkspaceId, 'debtors'),
+              where('ownerId', '==', activeWorkspaceId),
+              limit(200),
+            ),
+          ).catch(() => null),
+          getDocs(
+            query(
+              collection(db, 'shared_debtors'),
+              where('ownerId', '==', activeWorkspaceId),
+              limit(200),
+            ),
+          ).catch(() => null),
+          getDocs(
+            query(
+              collection(db, 'workspaces', activeWorkspaceId, 'expenses'),
+              where('ownerId', '==', activeWorkspaceId),
+              limit(200),
+            ),
+          ).catch(() => null),
+          getDocs(
+            query(
+              collection(db, 'workspaces', activeWorkspaceId, 'dailyRevenue'),
+              where('ownerId', '==', activeWorkspaceId),
+              limit(60),
+            ),
+          ).catch(() => null),
+          getDocs(
+            query(
+              collection(db, 'shared_ai_events'),
+              where('ownerId', '==', activeWorkspaceId),
+              limit(60),
+            ),
+          ).catch(() => null),
+        ]);
+
+        if (txSnap && !txSnap.empty) {
+          const txList: TransactionRecord[] = sanitizeTransactions(
+            txSnap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() })),
+          );
+          txList.sort((a, b) =>
+            `${b.jalaliDate} ${b.jalaliTime}`.localeCompare(
+              `${a.jalaliDate} ${a.jalaliTime}`,
+            ),
+          );
+          transactionsRef.current = txList;
+          setTransactions(txList);
+          persistDualJson(LOCAL_KEYS.TRANSACTIONS, txList);
+        }
+
+        const mergedDebtors = new Map<string, DebtorRecord>();
+        for (const d of debtorsRef.current) mergedDebtors.set(d.id, d);
+        if (debSnap && !debSnap.empty) {
+          for (const docSnap of debSnap.docs) {
+            const d = docSnap.data();
+            mergedDebtors.set(docSnap.id, {
+              id: docSnap.id,
+              firstName: String(d.firstName || 'مشتری'),
+              lastName: String(d.lastName || ''),
+              phone: String(d.phone || ''),
+              amount: Number(d.amount) || 0,
+              originalAmount: Number(d.originalAmount) || 0,
+              stationNumber: (Number(d.stationNumber) || 0) as 0 | 1 | 2 | 3 | 4,
+              jalaliDate: String(d.jalaliDate || ''),
+              jalaliTime: String(d.jalaliTime || ''),
+              status: d.status === 'paid' || d.status === 'partial' ? d.status : 'unpaid',
+              note: String(d.note || ''),
+              durationSeconds:
+                typeof d.durationSeconds === 'number' ? Math.max(0, Math.round(d.durationSeconds)) : undefined,
+              settledMethod:
+                d.settledMethod === 'cash' || d.settledMethod === 'pos' || d.settledMethod === 'card_to_card'
+                  ? d.settledMethod
+                  : undefined,
+              settledCardId: typeof d.settledCardId === 'string' && d.settledCardId ? d.settledCardId : undefined,
+              settledRef: typeof d.settledRef === 'string' && d.settledRef ? d.settledRef : undefined,
+            });
+          }
+        }
+        // shared_debtors takes precedence when synced from debtor_ledger
+        if (sharedDebSnap && !sharedDebSnap.empty) {
+          for (const docSnap of sharedDebSnap.docs) {
+            const d = docSnap.data();
+            mergedDebtors.set(docSnap.id, {
+              id: docSnap.id,
+              firstName: String(d.firstName || 'مشتری'),
+              lastName: String(d.lastName || ''),
+              phone: String(d.phone || ''),
+              amount: Number(d.amount) || 0,
+              originalAmount: Number(d.originalAmount) || 0,
+              stationNumber: (Number(d.stationNumber) || 0) as 0 | 1 | 2 | 3 | 4,
+              jalaliDate: String(d.jalaliDate || ''),
+              jalaliTime: String(d.jalaliTime || ''),
+              status: d.status === 'paid' || d.status === 'partial' ? d.status : 'unpaid',
+              note: String(d.note || ''),
+              dueDate: typeof d.dueDate === 'string' && d.dueDate ? d.dueDate.slice(0, 16) : undefined,
+              sourceProgram: d.sourceProgram === 'debtor_ledger' ? 'debtor_ledger' : 'mrfifa',
+              lastUpdatedBy: typeof d.lastUpdatedBy === 'string' ? d.lastUpdatedBy.slice(0, 64) : undefined,
+              durationSeconds:
+                typeof d.durationSeconds === 'number' ? Math.max(0, Math.round(d.durationSeconds)) : undefined,
+              settledMethod:
+                d.settledMethod === 'cash' || d.settledMethod === 'pos' || d.settledMethod === 'card_to_card'
+                  ? d.settledMethod
+                  : undefined,
+              settledCardId: typeof d.settledCardId === 'string' && d.settledCardId ? d.settledCardId : undefined,
+              settledRef: typeof d.settledRef === 'string' && d.settledRef ? d.settledRef : undefined,
+            });
+          }
+        }
+        const finalDebtors = Array.from(mergedDebtors.values()).sort((a, b) =>
+          `${b.jalaliDate} ${b.jalaliTime}`.localeCompare(
+            `${a.jalaliDate} ${a.jalaliTime}`,
+          ),
+        );
+        debtorsRef.current = finalDebtors;
+        setDebtors(finalDebtors);
+        persistDualJson(LOCAL_KEYS.DEBTORS, finalDebtors);
+
+        if (expSnap && !expSnap.empty) {
+          const expList = sanitizeExpenses(
+            expSnap.docs.map((docSnap) => ({ id: docSnap.id, ...docSnap.data() })),
+          );
+          setExpenses(expList);
+          persistDualJson(LOCAL_KEYS.EXPENSES, expList.slice(0, 300));
+        }
+
+        if (revSnap && !revSnap.empty) {
+          const mergedRev: Record<string, unknown> = { ...dailyRevenueOverridesRef.current };
+          for (const docSnap of revSnap.docs) {
+            const data = docSnap.data();
+            const dateKey = String(data?.jalaliDate || docSnap.id.replace(/-/g, '/'));
+            if (typeof data?.dataJson === 'string') {
+              try {
+                mergedRev[dateKey] = JSON.parse(data.dataJson);
+              } catch {
+                // ignore malformed entry
+              }
+            }
+          }
+          const cleanRev = sanitizeDailyRevenueOverrides(mergedRev);
+          dailyRevenueOverridesRef.current = cleanRev;
+          setDailyRevenueOverrides(cleanRev);
+          safeSetLocalStorage(LOCAL_KEYS.DAILY_REVENUE_OVERRIDES, JSON.stringify(cleanRev));
+        }
+
+        if (evSnap && !evSnap.empty) {
+          const evList: SharedAiEventRecord[] = evSnap.docs.map((docSnap) => {
+            const e = docSnap.data();
+            const ts = e.createdAt as { toMillis?: () => number } | undefined;
+            return {
+              id: docSnap.id,
+              type: String(e.type || ''),
+              payload:
+                typeof e.payload === 'string'
+                  ? e.payload.slice(0, 4000)
+                  : JSON.stringify(e.payload ?? {}).slice(0, 4000),
+              sourceProgram:
+                e.sourceProgram === 'debtor_ledger' ? 'debtor_ledger' : 'mrfifa',
+              lastUpdatedBy:
+                typeof e.lastUpdatedBy === 'string' ? e.lastUpdatedBy.slice(0, 64) : undefined,
+              createdAtMs:
+                ts && typeof ts.toMillis === 'function' ? ts.toMillis() : Date.now(),
+            };
+          });
+          evList.sort((a, b) => b.createdAtMs - a.createdAtMs);
+          sharedAiEventsRef.current = evList;
+          setSharedAiEvents(evList);
+          persistDualJson(LOCAL_KEYS.SHARED_AI_EVENTS, evList.slice(0, 60));
+        }
+      }
+
+      const stamp = getJalaliStamp(new Date());
+      setAiLastSyncedLabel(`به‌روزشده ${stamp.jalaliTime}`);
+    } finally {
+      setAiRefreshing(false);
+    }
+  }, [activeWorkspaceId, isOnline]);
+
+  const handleOpenAiAssistant = useCallback(() => {
+    setAiMood('thinking');
+    if (aiOpenTimerRef.current !== null) {
+      window.clearTimeout(aiOpenTimerRef.current);
+      aiOpenTimerRef.current = null;
+    }
+    void handleRefreshAllAndSyncShared();
+    // Brief moment so the standalone robot visibly enters thinking/scan mode before the modal appears
+    aiOpenTimerRef.current = window.setTimeout(() => {
+      aiOpenTimerRef.current = null;
+      setShowAiModal(true);
+    }, 380);
+  }, [handleRefreshAllAndSyncShared]);
+
+  useEffect(() => {
+    if (!showAiModal) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setShowAiModal(false);
+        setAiMood(isOnline ? 'idle' : 'error');
+      }
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [showAiModal, isOnline]);
+
+  useEffect(() => {
+    return () => {
+      if (aiOpenTimerRef.current !== null) {
+        window.clearTimeout(aiOpenTimerRef.current);
+      }
+    };
+  }, []);
+
   const recordActivityAlert = useCallback(
     async (params: {
       stationNumber: 0 | 1 | 2 | 3 | 4;
@@ -2158,21 +2902,41 @@ export default function App() {
 
   const resetStationToIdle = useCallback(
     async (stationNumber: 1 | 2 | 3 | 4) => {
-      const st = stations.find((s) => s.stationNumber === stationNumber);
-      if (!st) return;
+      const st = stationsRef.current.find((s) => s.stationNumber === stationNumber);
+      const fallbackSound: AlarmSoundType = st?.alarmSound || 'whistle';
+      const fallbackControllers: ControllerCount = st?.controllers || 2;
+      stopStationAlarm(`p1:${stationNumber}`);
+      stopStationAlarm(`p2:${stationNumber}`);
+      delete lastAlarmPingRef.current[stationNumber];
+      delete lastAlarmPingRef.current[100 + stationNumber];
+      for (const k of Object.keys(fiveMinBeepRef.current)) {
+        if (k.startsWith(`p1:${stationNumber}:`) || k.startsWith(`p2:${stationNumber}:`)) {
+          delete fiveMinBeepRef.current[k];
+        }
+      }
+      for (const k of Object.keys(endAlarmPlayedRef.current)) {
+        if (k.startsWith(`p1:${stationNumber}:`) || k.startsWith(`p2:${stationNumber}:`)) {
+          delete endAlarmPlayedRef.current[k];
+        }
+      }
+      for (const k of Object.keys(autoOpenedAlarmRef.current)) {
+        if (k.startsWith(`${stationNumber}:`)) {
+          delete autoOpenedAlarmRef.current[k];
+        }
+      }
       await persistStation(
         {
           stationNumber,
           status: 'idle',
           mode: 'timed',
-          controllers: st.controllers,
+          controllers: fallbackControllers,
           startTimeMs: 0,
           targetEndTimeMs: 0,
           durationMinutes: 60,
           isPaused: false,
           pausedAtMs: 0,
           accumulatedPausedMs: 0,
-          alarmSound: st.alarmSound,
+          alarmSound: fallbackSound,
           customerName: '',
           roundingMode: 'none',
           manualAdjustment: 0,
@@ -2185,11 +2949,13 @@ export default function App() {
           prepaidCashAmount: 0,
           prepaidCardId: '',
           prepaidRef: '',
+          alert5Sent: false,
+          alertEndSent: false,
         },
         { immediate: true },
       );
     },
-    [stations, persistStation],
+    [persistStation],
   );
 
   const handleCloseTransferModal = useCallback(() => {
@@ -2591,16 +3357,21 @@ export default function App() {
   };
 
   const handleTogglePause = async (stationNumber: 1 | 2 | 3 | 4) => {
-    const st = stations.find((s) => s.stationNumber === stationNumber);
+    const st = stationsRef.current.find((s) => s.stationNumber === stationNumber);
     if (!st || st.status === 'idle') return;
     const now = Date.now();
 
     if (!st.isPaused) {
-      await persistStation({
-        ...st,
-        isPaused: true,
-        pausedAtMs: now,
-      });
+      stopStationAlarm(`p1:${stationNumber}`);
+      cancelPendingVoiceRepeats();
+      await persistStation(
+        {
+          ...st,
+          isPaused: true,
+          pausedAtMs: now,
+        },
+        { immediate: true },
+      );
       void recordActivityAlert({
         stationNumber,
         category: 'time',
@@ -2608,17 +3379,23 @@ export default function App() {
         details: `تایمر دستگاه ${stationNumber} متوقف شد`,
       });
     } else {
-      const pauseDelta = st.pausedAtMs > 0 ? Math.max(0, now - st.pausedAtMs) : 0;
-      await persistStation({
-        ...st,
-        isPaused: false,
-        pausedAtMs: 0,
-        accumulatedPausedMs: (st.accumulatedPausedMs || 0) + pauseDelta,
-        targetEndTimeMs:
-          st.mode === 'timed' && st.targetEndTimeMs > 0
-            ? st.targetEndTimeMs + pauseDelta
-            : st.targetEndTimeMs,
-      });
+      const prevPausedAt = Math.max(0, Math.round(Number(st.pausedAtMs) || 0));
+      const pauseDelta = prevPausedAt > 0 ? Math.max(0, now - prevPausedAt) : 0;
+      const prevAccum = Math.max(0, Math.round(Number(st.accumulatedPausedMs) || 0));
+      const prevTargetEnd = Math.max(0, Math.round(Number(st.targetEndTimeMs) || 0));
+      await persistStation(
+        {
+          ...st,
+          isPaused: false,
+          pausedAtMs: 0,
+          accumulatedPausedMs: prevAccum + pauseDelta,
+          targetEndTimeMs:
+            st.mode === 'timed' && prevTargetEnd > 0
+              ? prevTargetEnd + pauseDelta
+              : prevTargetEnd,
+        },
+        { immediate: true },
+      );
       void recordActivityAlert({
         stationNumber,
         category: 'time',
@@ -2639,6 +3416,14 @@ export default function App() {
     const baseEnd = Math.max(referenceNow, st.targetEndTimeMs);
     const nextEndMs = baseEnd + addMinutes * 60 * 1000;
     const nextRemMs = nextEndMs - referenceNow;
+    if (nextRemMs > 0) {
+      stopStationAlarm(`p1:${stationNumber}`);
+      for (const k of Object.keys(endAlarmPlayedRef.current)) {
+        if (k.startsWith(`p1:${stationNumber}:`)) {
+          delete endAlarmPlayedRef.current[k];
+        }
+      }
+    }
     await persistStation({
       ...st,
       status: 'running',
@@ -2678,8 +3463,9 @@ export default function App() {
   };
 
   const handleSilenceAlarm = async (stationNumber: 1 | 2 | 3 | 4) => {
-    const st = stations.find((s) => s.stationNumber === stationNumber);
+    const st = stationsRef.current.find((s) => s.stationNumber === stationNumber);
     if (!st) return;
+    stopStationAlarm(`p1:${stationNumber}`);
     cancelPendingVoiceRepeats();
     await persistStation({ ...st, status: 'running' });
     void recordActivityAlert({
@@ -2691,15 +3477,26 @@ export default function App() {
   };
 
   const handleCancelSession = async (stationNumber: 1 | 2 | 3 | 4) => {
-    const st = stations.find((s) => s.stationNumber === stationNumber);
+    const st = stationsRef.current.find((s) => s.stationNumber === stationNumber);
     if (!st) return;
+    const elapsedSeconds =
+      st.status !== 'idle' && st.startTimeMs > 0
+        ? computeLiveSessionMetrics(st, Date.now(), settingsRef.current).elapsedSeconds
+        : 0;
+    const elapsedLabel = formatDurationHMS(elapsedSeconds);
     cancelPendingVoiceRepeats();
+    setCheckoutReq((curr) =>
+      curr && curr.station.stationNumber === stationNumber ? null : curr,
+    );
     await resetStationToIdle(stationNumber);
     void recordActivityAlert({
       stationNumber,
       category: 'session',
-      actionTitle: 'لغو جلسه بدون تسویه',
-      details: `جلسه فعال دستگاه ${stationNumber} لغو و به حالت آماده بازگشت`,
+      actionTitle: 'ریست سفارش بدون ثبت درآمد',
+      details: `سفارش دستگاه ${stationNumber} (زمان سپری‌شده: ${elapsedLabel}) ریست و صفر شد؛ هیچ مبلغی به درآمد روزانه یا صندوق اضافه نشد`.slice(
+        0,
+        SCHEMA_LIMITS.ALERT_DETAILS_MAX,
+      ),
     });
   };
 
@@ -2748,12 +3545,13 @@ export default function App() {
   };
 
   const handleToggleCoPlayerPause = async (stationNumber: 1 | 2 | 3 | 4) => {
-    const st = stations.find((s) => s.stationNumber === stationNumber);
+    const st = stationsRef.current.find((s) => s.stationNumber === stationNumber);
     if (!st || st.coPlayer.status === 'idle') return;
     const cp = st.coPlayer;
     const now = Date.now();
 
     if (!cp.isPaused) {
+      stopStationAlarm(`p2:${stationNumber}`);
       await persistStation({
         ...st,
         coPlayer: {
@@ -2791,6 +3589,14 @@ export default function App() {
     const baseEnd = Math.max(referenceNow, cp.targetEndTimeMs);
     const nextEndMs = baseEnd + addMinutes * 60 * 1000;
     const nextRemMs = nextEndMs - referenceNow;
+    if (nextRemMs > 0) {
+      stopStationAlarm(`p2:${stationNumber}`);
+      for (const k of Object.keys(endAlarmPlayedRef.current)) {
+        if (k.startsWith(`p2:${stationNumber}:`)) {
+          delete endAlarmPlayedRef.current[k];
+        }
+      }
+    }
     await persistStation({
       ...st,
       coPlayer: {
@@ -2814,8 +3620,9 @@ export default function App() {
   };
 
   const handleSilenceCoPlayerAlarm = async (stationNumber: 1 | 2 | 3 | 4) => {
-    const st = stations.find((s) => s.stationNumber === stationNumber);
+    const st = stationsRef.current.find((s) => s.stationNumber === stationNumber);
     if (!st || st.coPlayer.status !== 'alarm') return;
+    stopStationAlarm(`p2:${stationNumber}`);
     cancelPendingVoiceRepeats();
     await persistStation({
       ...st,
@@ -2824,11 +3631,38 @@ export default function App() {
   };
 
   const handleResetCoPlayer = async (stationNumber: 1 | 2 | 3 | 4) => {
-    const st = stations.find((s) => s.stationNumber === stationNumber);
+    const st = stationsRef.current.find((s) => s.stationNumber === stationNumber);
     if (!st) return;
-    await persistStation({
-      ...st,
-      coPlayer: createDefaultCoPlayer(),
+    stopStationAlarm(`p2:${stationNumber}`);
+    if (st.coPlayer?.status === 'alarm') {
+      cancelPendingVoiceRepeats();
+    }
+    delete lastAlarmPingRef.current[100 + stationNumber];
+    for (const k of Object.keys(fiveMinBeepRef.current)) {
+      if (k.startsWith(`p2:${stationNumber}:`)) {
+        delete fiveMinBeepRef.current[k];
+      }
+    }
+    for (const k of Object.keys(endAlarmPlayedRef.current)) {
+      if (k.startsWith(`p2:${stationNumber}:`)) {
+        delete endAlarmPlayedRef.current[k];
+      }
+    }
+    await persistStation(
+      {
+        ...st,
+        coPlayer: createDefaultCoPlayer(),
+      },
+      { immediate: true },
+    );
+    void recordActivityAlert({
+      stationNumber,
+      category: 'session',
+      actionTitle: 'ریست وقت نفر دوم بدون ثبت درآمد',
+      details: `وقت نفر دوم دستگاه ${stationNumber} ریست و صفر شد؛ هیچ مبلغی به درآمد روزانه یا صندوق اضافه نشد`.slice(
+        0,
+        SCHEMA_LIMITS.ALERT_DETAILS_MAX,
+      ),
     });
   };
 
@@ -2836,7 +3670,49 @@ export default function App() {
     tx: Omit<TransactionRecord, 'id'>,
   ): Promise<void> => {
     const txId = `tx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    const nextRecord: TransactionRecord = { id: txId, ...tx };
+    const rawCtrl = Number(tx.controllers);
+    const safeControllers: ControllerCount =
+      rawCtrl === 1 || rawCtrl === 3 || rawCtrl === 4 ? rawCtrl : 2;
+    const safeStationNum: 0 | 1 | 2 | 3 | 4 =
+      tx.stationNumber >= 1 && tx.stationNumber <= 4
+        ? (Math.floor(tx.stationNumber) as 1 | 2 | 3 | 4)
+        : 0;
+    const safeStart = Math.max(0, Math.round(Number(tx.startTimeMs) || 0));
+    const safeEnd = Math.max(0, Math.round(Number(tx.endTimeMs) || Date.now()));
+    const safeDuration = Math.max(
+      0,
+      Math.min(864000, Math.floor(Number(tx.durationSeconds) || 0)),
+    );
+    const safeAmount = Math.max(
+      0,
+      Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(tx.amount) || 0)),
+    );
+    const rawAdj = Number(tx.adjustmentAmount);
+    const safeAdj =
+      Number.isFinite(rawAdj) && Math.round(rawAdj) !== 0
+        ? Math.max(
+            -SCHEMA_LIMITS.MAX_AMOUNT,
+            Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(rawAdj)),
+          )
+        : 0;
+    const safePosRef = String(tx.posRef || '').slice(0, SCHEMA_LIMITS.POS_REF_MAX);
+    const safeNote = String(tx.note || '').slice(0, SCHEMA_LIMITS.TX_NOTE_MAX);
+    const safeMethod = normalizePaymentMethod(tx.paymentMethod);
+
+    const nextRecord: TransactionRecord = {
+      id: txId,
+      ...tx,
+      stationNumber: safeStationNum,
+      controllers: safeControllers,
+      startTimeMs: safeStart,
+      endTimeMs: safeEnd,
+      durationSeconds: safeDuration,
+      amount: safeAmount,
+      paymentMethod: safeMethod,
+      posRef: safePosRef,
+      note: safeNote,
+      ...(safeAdj !== 0 ? { adjustmentAmount: safeAdj } : {}),
+    };
     const nextTransactions = [nextRecord, ...transactionsRef.current];
     transactionsRef.current = nextTransactions;
     setTransactions(nextTransactions);
@@ -2848,27 +3724,26 @@ export default function App() {
     const path = `workspaces/${activeWorkspaceId}/transactions/${txId}`;
     void setDoc(doc(db, 'workspaces', activeWorkspaceId, 'transactions', txId), {
       ownerId: activeWorkspaceId,
-      stationNumber: tx.stationNumber,
-      type: tx.type,
-      controllers: tx.controllers,
-      mode: tx.mode,
-      startTimeMs: tx.startTimeMs,
-      endTimeMs: tx.endTimeMs,
-      durationSeconds: tx.durationSeconds,
-      amount: tx.amount,
-      paymentMethod: tx.paymentMethod,
-      posRef: tx.posRef.slice(0, SCHEMA_LIMITS.POS_REF_MAX),
-      jalaliDate: tx.jalaliDate,
-      jalaliMonth: tx.jalaliMonth,
-      jalaliTime: tx.jalaliTime,
-      note: tx.note.slice(0, SCHEMA_LIMITS.TX_NOTE_MAX),
-      ...(tx.cardId ? { cardId: tx.cardId.slice(0, 64) } : {}),
-      ...(tx.cardLabel ? { cardLabel: tx.cardLabel.slice(0, 60) } : {}),
-      ...(typeof tx.adjustmentAmount === 'number' && tx.adjustmentAmount !== 0
-        ? { adjustmentAmount: Math.round(tx.adjustmentAmount) }
-        : {}),
+      stationNumber: safeStationNum,
+      type: nextRecord.type,
+      controllers: safeControllers,
+      mode: nextRecord.mode,
+      startTimeMs: safeStart,
+      endTimeMs: safeEnd,
+      durationSeconds: safeDuration,
+      amount: safeAmount,
+      paymentMethod: safeMethod,
+      posRef: safePosRef,
+      jalaliDate: nextRecord.jalaliDate,
+      jalaliMonth: nextRecord.jalaliMonth,
+      jalaliTime: nextRecord.jalaliTime,
+      note: safeNote,
+      ...(nextRecord.cardId ? { cardId: nextRecord.cardId.slice(0, 64) } : {}),
+      ...(nextRecord.cardLabel ? { cardLabel: nextRecord.cardLabel.slice(0, 60) } : {}),
+      ...(safeAdj !== 0 ? { adjustmentAmount: safeAdj } : {}),
       createdAt: serverTimestamp(),
     }).catch((err) => {
+      if (isTransientNetworkError(err)) return;
       try {
         handleFirestoreError(err, OperationType.CREATE, path);
       } catch {
@@ -3032,61 +3907,88 @@ export default function App() {
       note: string;
     } & CheckoutLoyaltyPayload,
   ) => {
-    const now = new Date();
-    const stamp = getJalaliStamp(now);
-    const prepaidAmt = Math.max(0, Number(params.station.prepaidAmount) || 0);
-    await createTransaction({
-      stationNumber: params.station.stationNumber,
-      type: 'session',
-      controllers: params.station.controllers,
-      mode: params.station.mode,
-      startTimeMs: params.station.startTimeMs,
-      endTimeMs: now.getTime(),
-      durationSeconds: params.elapsedSeconds,
-      amount: params.finalAmount,
-      paymentMethod: params.method,
-      posRef: params.posRef,
-      jalaliDate: stamp.jalaliDate,
-      jalaliMonth: stamp.jalaliMonth,
-      jalaliTime: stamp.jalaliTime,
-      note:
-        params.finalAmount === 0 && prepaidAmt > 0 && !params.note
-          ? 'تسویه کامل با پیش‌پرداخت قبلی'
-          : params.note,
-      ...(params.method === 'card_to_card' && params.cardId
-        ? { cardId: params.cardId, cardLabel: params.cardLabel || '' }
-        : {}),
-      ...(params.adjustmentAmount
-        ? { adjustmentAmount: params.adjustmentAmount }
-        : {}),
-    });
+    const stationNum = params.station.stationNumber;
+    if (checkoutInFlightRef.current.has(stationNum)) return;
+    checkoutInFlightRef.current.add(stationNum);
+    try {
+      const now = new Date();
+      const stamp = getJalaliStamp(now);
+      const prepaidAmt = Math.max(0, Number(params.station.prepaidAmount) || 0);
+      const safeAmount = Math.max(
+        0,
+        Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(params.finalAmount) || 0)),
+      );
+      const safeElapsed = Math.max(
+        0,
+        Math.min(864000, Math.floor(Number(params.elapsedSeconds) || 0)),
+      );
 
-    await accrueCustomerLoyalty({
-      customerId: params.customerId,
-      customerName: params.station.customerName,
-      customerPhone: params.customerPhone,
-      saveNewCustomer: params.saveNewCustomer,
-      elapsedSeconds: params.elapsedSeconds,
-      spentAmount: params.finalAmount,
-      redeemedFreeHour: params.redeemedFreeHour,
-    });
+      stopStationAlarm(`p1:${stationNum}`);
+      stopStationAlarm(`p2:${stationNum}`);
+      cancelPendingVoiceRepeats();
+      await createTransaction({
+        stationNumber: stationNum,
+        type: 'session',
+        controllers: params.station.controllers,
+        mode: params.station.mode,
+        startTimeMs: Math.max(0, Math.round(Number(params.station.startTimeMs) || 0)),
+        endTimeMs: now.getTime(),
+        durationSeconds: safeElapsed,
+        amount: safeAmount,
+        paymentMethod: params.method,
+        posRef: String(params.posRef || ''),
+        jalaliDate: stamp.jalaliDate,
+        jalaliMonth: stamp.jalaliMonth,
+        jalaliTime: stamp.jalaliTime,
+        note:
+          safeAmount === 0 && prepaidAmt > 0 && !params.note
+            ? 'تسویه کامل با پیش‌پرداخت قبلی'
+            : String(params.note || ''),
+        ...(params.method === 'card_to_card' && params.cardId
+          ? { cardId: params.cardId, cardLabel: params.cardLabel || '' }
+          : {}),
+        ...(params.adjustmentAmount
+          ? { adjustmentAmount: Math.round(Number(params.adjustmentAmount) || 0) }
+          : {}),
+      });
 
-    if (settings.soundEnabled) playActionChime('checkout');
-    await resetStationToIdle(params.station.stationNumber);
-    void recordActivityAlert({
-      stationNumber: params.station.stationNumber,
-      category: 'transaction',
-      actionTitle: `تسویه حساب (${getPaymentMethodLabel(params.method)})`,
-      details: `دستگاه ${params.station.stationNumber} به مبلغ ${formatToman(params.finalAmount)} تومان تسویه شد`,
-    });
-    setCheckoutReq(null);
+      await resetStationToIdle(stationNum);
+      setCheckoutReq(null);
+
+      try {
+        await accrueCustomerLoyalty({
+          customerId: params.customerId,
+          customerName: params.station.customerName,
+          customerPhone: params.customerPhone,
+          saveNewCustomer: params.saveNewCustomer,
+          elapsedSeconds: safeElapsed,
+          spentAmount: safeAmount,
+          redeemedFreeHour: params.redeemedFreeHour,
+        });
+      } catch (err) {
+        console.warn('Loyalty accrual failed after checkout:', err);
+      }
+
+      if (settingsRef.current.soundEnabled) playActionChime('checkout');
+      void recordActivityAlert({
+        stationNumber: stationNum,
+        category: 'transaction',
+        actionTitle: `تسویه حساب (${getPaymentMethodLabel(params.method)})`,
+        details: `دستگاه ${stationNum} به مبلغ ${formatToman(safeAmount)} تومان تسویه شد`,
+      });
+    } finally {
+      checkoutInFlightRef.current.delete(stationNum);
+    }
   };
 
   const handleConfirmSplitPayment = async (params: SplitPaymentParams) => {
+    const stationNum = params.station.stationNumber;
+    if (checkoutInFlightRef.current.has(stationNum)) return;
+    checkoutInFlightRef.current.add(stationNum);
+    try {
     const now = new Date();
     const nowEpoch = now.getTime();
     const stamp = getJalaliStamp(now);
-    const stationNum = params.station.stationNumber;
     const currentSt =
       stationsRef.current.find((s) => s.stationNumber === stationNum) ?? params.station;
     const cleanedRef = toEnglishDigits(params.posRef || '')
@@ -3096,17 +3998,39 @@ export default function App() {
       0,
       Math.min(864000, Math.floor(Number(params.elapsedSeconds) || 0)),
     );
+    const safeStart = Math.max(0, Math.round(Number(params.station.startTimeMs) || 0));
     const legs = (
       [
-        { method: 'cash' as PaymentMethod, amount: Math.max(0, Math.round(params.cashAmount)) },
-        { method: 'pos' as PaymentMethod, amount: Math.max(0, Math.round(params.posAmount)) },
+        { method: 'cash' as PaymentMethod, amount: Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(params.cashAmount) || 0))) },
+        { method: 'pos' as PaymentMethod, amount: Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(params.posAmount) || 0))) },
         {
           method: 'card_to_card' as PaymentMethod,
-          amount: Math.max(0, Math.round(params.cardToCardAmount)),
+          amount: Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(params.cardToCardAmount) || 0))),
         },
       ]
     ).filter((l) => l.amount > 0);
-    const debtAmt = Math.max(0, Math.round(params.debtAmount));
+    const debtAmt = Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(params.debtAmount) || 0)));
+
+    stopStationAlarm(`p1:${stationNum}`);
+    stopStationAlarm(`p2:${stationNum}`);
+    cancelPendingVoiceRepeats();
+    delete lastAlarmPingRef.current[stationNum];
+    delete lastAlarmPingRef.current[100 + stationNum];
+    for (const k of Object.keys(fiveMinBeepRef.current)) {
+      if (k.startsWith(`p1:${stationNum}:`) || k.startsWith(`p2:${stationNum}:`)) {
+        delete fiveMinBeepRef.current[k];
+      }
+    }
+    for (const k of Object.keys(endAlarmPlayedRef.current)) {
+      if (k.startsWith(`p1:${stationNum}:`) || k.startsWith(`p2:${stationNum}:`)) {
+        delete endAlarmPlayedRef.current[k];
+      }
+    }
+    for (const k of Object.keys(autoOpenedAlarmRef.current)) {
+      if (k.startsWith(`${stationNum}:`)) {
+        delete autoOpenedAlarmRef.current[k];
+      }
+    }
 
     const idleStation: StationState = {
       stationNumber: stationNum,
@@ -3132,6 +4056,8 @@ export default function App() {
       prepaidCashAmount: 0,
       prepaidCardId: '',
       prepaidRef: '',
+      alert5Sent: false,
+      alertEndSent: false,
     };
 
     const hasCashLeg = legs.some((l) => l.method === 'cash');
@@ -3153,7 +4079,7 @@ export default function App() {
       type: 'session',
       controllers: params.station.controllers,
       mode: params.station.mode,
-      startTimeMs: params.station.startTimeMs,
+      startTimeMs: safeStart,
       endTimeMs: nowEpoch,
       durationSeconds: idx === 0 ? safeDuration : 0,
       amount: leg.amount,
@@ -3169,8 +4095,13 @@ export default function App() {
       ...(leg.method === 'card_to_card' && params.cardId
         ? { cardId: params.cardId, cardLabel: params.cardLabel || '' }
         : {}),
-      ...(idx === 0 && params.adjustmentAmount
-        ? { adjustmentAmount: params.adjustmentAmount }
+      ...(idx === 0 && params.adjustmentAmount && Math.round(Number(params.adjustmentAmount) || 0) !== 0
+        ? {
+            adjustmentAmount: Math.max(
+              -SCHEMA_LIMITS.MAX_AMOUNT,
+              Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(params.adjustmentAmount) || 0)),
+            ),
+          }
         : {}),
     }));
 
@@ -3203,6 +4134,7 @@ export default function App() {
       persistDualJson(LOCAL_KEYS.TRANSACTIONS, nextTransactions);
     }
     if (newDebtorRecord) {
+      lastDebtorsWriteAtRef.current = Date.now();
       const nextDebtors = [newDebtorRecord, ...debtorsRef.current];
       debtorsRef.current = nextDebtors;
       setDebtors(nextDebtors);
@@ -3215,6 +4147,7 @@ export default function App() {
     setStations(nextStations);
     persistDualJson(LOCAL_KEYS.STATIONS, nextStations);
 
+    lastStationWriteAtRef.current[stationNum] = Date.now();
     if (activeWorkspaceId) {
       const batch = writeBatch(db);
       for (const tx of newTxRecords) {
@@ -3251,7 +4184,7 @@ export default function App() {
           amount: newDebtorRecord.amount,
           originalAmount: newDebtorRecord.originalAmount,
           stationNumber: newDebtorRecord.stationNumber,
-          durationSeconds: Math.max(0, Math.round(params.elapsedSeconds || 0)),
+          durationSeconds: safeDuration,
           jalaliDate: newDebtorRecord.jalaliDate,
           jalaliTime: newDebtorRecord.jalaliTime,
           status: newDebtorRecord.status,
@@ -3265,6 +4198,7 @@ export default function App() {
         buildFirestoreStationPayload(activeWorkspaceId, idleStation),
       );
       void batch.commit().catch((err) => {
+        if (isTransientNetworkError(err)) return;
         try {
           handleFirestoreError(
             err,
@@ -3277,32 +4211,53 @@ export default function App() {
       });
     }
 
+    if (newDebtorRecord) {
+      void upsertSharedDebtor(newDebtorRecord);
+      void emitSharedAiEvent('debtor.created', {
+        debtorId: newDebtorRecord.id,
+        name: `${newDebtorRecord.firstName} ${newDebtorRecord.lastName}`.trim(),
+        amount: newDebtorRecord.amount,
+        summary: `ثبت بدهکار از پرداخت ترکیبی: ${newDebtorRecord.firstName} ${newDebtorRecord.lastName} (${formatToman(newDebtorRecord.amount)} تومان)`.trim(),
+      });
+    }
+
+    setCheckoutReq(null);
+
     const paidTotal = legs.reduce((sum, l) => sum + l.amount, 0);
-    const resolvedCustomerId = await accrueCustomerLoyalty({
-      customerId: params.customerId,
-      customerName: params.station.customerName,
-      customerPhone: params.customerPhone || params.phone,
-      saveNewCustomer: params.saveNewCustomer,
-      elapsedSeconds: params.elapsedSeconds,
-      spentAmount: paidTotal,
-      redeemedFreeHour: params.redeemedFreeHour,
-    });
+    let resolvedCustomerId: string | null = null;
+    try {
+      resolvedCustomerId = await accrueCustomerLoyalty({
+        customerId: params.customerId,
+        customerName: params.station.customerName,
+        customerPhone: params.customerPhone || params.phone,
+        saveNewCustomer: params.saveNewCustomer,
+        elapsedSeconds: safeDuration,
+        spentAmount: paidTotal,
+        redeemedFreeHour: params.redeemedFreeHour,
+      });
+    } catch (err) {
+      console.warn('Loyalty accrual failed after split checkout:', err);
+    }
 
     if (debtAmt > 0 && params.addToCreditAccount !== false) {
-      const fullName = `${params.firstName.trim()} ${params.lastName.trim()}`.trim();
-      await applyCustomerCreditMovement({
-        customerId: resolvedCustomerId,
-        allowAutoCreate: true,
-        fallbackName: fullName || params.station.customerName,
-        fallbackPhone: params.phone,
-        type: 'charge',
-        amount: debtAmt,
-        paymentMethod: 'none',
-        callerPhone: '',
-        note: baseNote ? `باقیمانده ترکیبی | ${baseNote}` : 'باقیمانده پرداخت ترکیبی',
-        stationNumber: stationNum,
-        requestToken: `split_${stationNum}_${nowEpoch}`,
-      });
+      try {
+        const fullName = `${params.firstName.trim()} ${params.lastName.trim()}`.trim();
+        await applyCustomerCreditMovement({
+          customerId: resolvedCustomerId,
+          allowAutoCreate: true,
+          fallbackName: fullName || params.station.customerName,
+          fallbackPhone: params.phone,
+          type: 'charge',
+          amount: debtAmt,
+          paymentMethod: 'none',
+          callerPhone: '',
+          note: baseNote ? `باقیمانده ترکیبی | ${baseNote}` : 'باقیمانده پرداخت ترکیبی',
+          stationNumber: stationNum,
+          requestToken: `split_${stationNum}_${nowEpoch}`,
+        });
+      } catch (err) {
+        console.warn('Credit movement failed after split checkout:', err);
+      }
     }
 
     if (newDebtorRecord) {
@@ -3312,7 +4267,7 @@ export default function App() {
       });
     }
 
-    if (settings.soundEnabled) playActionChime('checkout');
+    if (settingsRef.current.soundEnabled) playActionChime('checkout');
     const summaryParts = [
       ...legs.map((l) => `${getPaymentMethodLabel(l.method)}: ${formatToman(l.amount)}`),
       debtAmt > 0 ? `بدهکار: ${formatToman(debtAmt)}` : '',
@@ -3326,7 +4281,9 @@ export default function App() {
         SCHEMA_LIMITS.ALERT_DETAILS_MAX,
       ),
     });
-    setCheckoutReq(null);
+    } finally {
+      checkoutInFlightRef.current.delete(stationNum);
+    }
   };
 
   const handleAddDebtor = async (
@@ -3337,28 +4294,46 @@ export default function App() {
       amount: number;
       stationNumber: 0 | 1 | 2 | 3 | 4;
       durationSeconds?: number;
+      jalaliDate?: string;
+      jalaliTime?: string;
       note: string;
     },
     silentAlert = false,
   ) => {
     const stamp = getJalaliStamp(new Date());
+    const finalDate =
+      (params.jalaliDate ? normalizeJalaliDateInput(params.jalaliDate) : null) ||
+      stamp.jalaliDate;
+    const finalTime =
+      (params.jalaliTime ? normalizeJalaliTimeInput(params.jalaliTime) : null) ||
+      stamp.jalaliTime;
     const debtorId = `deb_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     const safeDuration = Math.max(0, Math.min(86400 * 7, Math.round(params.durationSeconds || 0)));
 
+    const safeAmount = Math.max(
+      0,
+      Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(params.amount) || 0)),
+    );
+    const safeFirst = String(params.firstName || '').trim().slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX) || 'مشتری';
+    const safeLast = String(params.lastName || '').trim().slice(0, SCHEMA_LIMITS.LAST_NAME_MAX);
+    const safePhone = toEnglishDigits(params.phone || '').trim().slice(0, SCHEMA_LIMITS.PHONE_MAX);
+    const safeNote = String(params.note || '').slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX);
+
     const nextRecord: DebtorRecord = {
       id: debtorId,
-      firstName: params.firstName,
-      lastName: params.lastName,
-      phone: params.phone,
-      amount: params.amount,
-      originalAmount: params.amount,
+      firstName: safeFirst,
+      lastName: safeLast,
+      phone: safePhone,
+      amount: safeAmount,
+      originalAmount: safeAmount,
       stationNumber: params.stationNumber,
       durationSeconds: safeDuration || undefined,
-      jalaliDate: stamp.jalaliDate,
-      jalaliTime: stamp.jalaliTime,
+      jalaliDate: finalDate,
+      jalaliTime: finalTime,
       status: 'unpaid',
-      note: params.note,
+      note: safeNote,
     };
+    lastDebtorsWriteAtRef.current = Date.now();
     const nextDebtors = [nextRecord, ...debtorsRef.current];
     debtorsRef.current = nextDebtors;
     setDebtors(nextDebtors);
@@ -3368,20 +4343,21 @@ export default function App() {
       const path = `workspaces/${activeWorkspaceId}/debtors/${debtorId}`;
       void setDoc(doc(db, 'workspaces', activeWorkspaceId, 'debtors', debtorId), {
         ownerId: activeWorkspaceId,
-        firstName: params.firstName.slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
-        lastName: params.lastName.slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
-        phone: toEnglishDigits(params.phone).slice(0, SCHEMA_LIMITS.PHONE_MAX),
-        amount: params.amount,
-        originalAmount: params.amount,
+        firstName: safeFirst,
+        lastName: safeLast,
+        phone: safePhone,
+        amount: safeAmount,
+        originalAmount: safeAmount,
         stationNumber: params.stationNumber,
         ...(safeDuration > 0 ? { durationSeconds: safeDuration } : {}),
-        jalaliDate: stamp.jalaliDate,
-        jalaliTime: stamp.jalaliTime,
+        jalaliDate: finalDate,
+        jalaliTime: finalTime,
         status: 'unpaid',
-        note: params.note.slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+        note: safeNote,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       }).catch((err) => {
+        if (isTransientNetworkError(err)) return;
         try {
           handleFirestoreError(err, OperationType.CREATE, path);
         } catch {
@@ -3389,6 +4365,14 @@ export default function App() {
         }
       });
     }
+
+    void upsertSharedDebtor(nextRecord);
+    void emitSharedAiEvent('debtor.created', {
+      debtorId: nextRecord.id,
+      name: `${safeFirst} ${safeLast}`.trim(),
+      amount: safeAmount,
+      summary: `ثبت بدهکار: ${safeFirst} ${safeLast} (${formatToman(safeAmount)} تومان)`.trim(),
+    });
 
     void dispatchDebtorSyncEvent(settingsRef.current, 'debtor.created', {
       debtor: nextRecord,
@@ -3398,8 +4382,11 @@ export default function App() {
       void recordActivityAlert({
         stationNumber: params.stationNumber,
         category: 'debtor',
-        actionTitle: `ثبت بدهکار (${params.firstName} ${params.lastName})`,
-        details: `مبلغ ${formatToman(params.amount)} تومان در دفتر بدهکاران ثبت شد`,
+        actionTitle: `ثبت بدهکار (${safeFirst} ${safeLast})`.trim().slice(0, SCHEMA_LIMITS.ALERT_TITLE_MAX),
+        details: `مبلغ ${formatToman(safeAmount)} تومان در تاریخ ${finalDate} در دفتر بدهکاران ثبت شد`.slice(
+          0,
+          SCHEMA_LIMITS.ALERT_DETAILS_MAX,
+        ),
       });
     }
   };
@@ -3414,17 +4401,37 @@ export default function App() {
       originalAmount: number;
       stationNumber: 0 | 1 | 2 | 3 | 4;
       durationSeconds: number;
+      jalaliDate?: string;
+      jalaliTime?: string;
       note: string;
     },
   ) => {
-    const cleanFirst = updates.firstName.trim().slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX);
+    const existing = debtorsRef.current.find((d) => d.id === debtorId);
+    if (!existing) return;
+    const isPaid = existing.status === 'paid';
+    const cleanFirst =
+      updates.firstName.trim().slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX) || existing.firstName || 'مشتری';
     const cleanLast = updates.lastName.trim().slice(0, SCHEMA_LIMITS.LAST_NAME_MAX);
     const cleanPhone = toEnglishDigits(updates.phone).trim().slice(0, SCHEMA_LIMITS.PHONE_MAX);
-    const cleanAmt = Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(updates.amount)));
-    const cleanOrig = Math.max(cleanAmt, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(updates.originalAmount)));
+    const cleanAmt = isPaid
+      ? 0
+      : Math.max(0, Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(updates.amount)));
+    const cleanOrig = Math.max(
+      cleanAmt,
+      Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(updates.originalAmount)),
+    );
     const cleanDur = Math.max(0, Math.min(86400 * 7, Math.round(updates.durationSeconds || 0)));
     const cleanNote = updates.note.trim().slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX);
+    const cleanDate =
+      (updates.jalaliDate ? normalizeJalaliDateInput(updates.jalaliDate) : null) ||
+      existing.jalaliDate ||
+      getJalaliStamp(new Date()).jalaliDate;
+    const cleanTime =
+      (updates.jalaliTime ? normalizeJalaliTimeInput(updates.jalaliTime) : null) ||
+      existing.jalaliTime ||
+      getJalaliStamp(new Date()).jalaliTime;
 
+    lastDebtorsWriteAtRef.current = Date.now();
     const nextDebtors = debtorsRef.current.map((d) =>
       d.id === debtorId
         ? {
@@ -3436,6 +4443,8 @@ export default function App() {
             originalAmount: cleanOrig,
             stationNumber: updates.stationNumber,
             durationSeconds: cleanDur,
+            jalaliDate: cleanDate,
+            jalaliTime: cleanTime,
             note: cleanNote,
           }
         : d,
@@ -3454,9 +4463,12 @@ export default function App() {
         originalAmount: cleanOrig,
         stationNumber: updates.stationNumber,
         durationSeconds: cleanDur,
+        jalaliDate: cleanDate,
+        jalaliTime: cleanTime,
         note: cleanNote,
         updatedAt: serverTimestamp(),
       }).catch((err) => {
+        if (isTransientNetworkError(err)) return;
         try {
           handleFirestoreError(err, OperationType.UPDATE, path);
         } catch {
@@ -3467,6 +4479,13 @@ export default function App() {
 
     const updatedDebtor = nextDebtors.find((d) => d.id === debtorId);
     if (updatedDebtor) {
+      void upsertSharedDebtor(updatedDebtor);
+      void emitSharedAiEvent('debtor.updated', {
+        debtorId: updatedDebtor.id,
+        name: `${updatedDebtor.firstName} ${updatedDebtor.lastName}`.trim(),
+        amount: updatedDebtor.amount,
+        summary: `ویرایش بدهکار: ${updatedDebtor.firstName} ${updatedDebtor.lastName} (${formatToman(updatedDebtor.amount)} تومان)`.trim(),
+      });
       void dispatchDebtorSyncEvent(settingsRef.current, 'debtor.updated', {
         debtor: updatedDebtor,
       });
@@ -3475,8 +4494,11 @@ export default function App() {
     void recordActivityAlert({
       stationNumber: updates.stationNumber,
       category: 'debtor',
-      actionTitle: `ویرایش پرونده بدهکار (${cleanFirst} ${cleanLast})`,
-      details: `مبلغ به ${formatToman(cleanAmt)} تومان به‌روزرسانی شد`,
+      actionTitle: `ویرایش پرونده بدهکار (${cleanFirst} ${cleanLast})`.trim().slice(0, SCHEMA_LIMITS.ALERT_TITLE_MAX),
+      details: `مبلغ به ${formatToman(isPaid ? cleanOrig : cleanAmt)} تومان (${cleanDate}) به‌روزرسانی شد`.slice(
+        0,
+        SCHEMA_LIMITS.ALERT_DETAILS_MAX,
+      ),
     });
   };
 
@@ -3491,52 +4513,79 @@ export default function App() {
       note: string;
     } & CheckoutLoyaltyPayload,
   ) => {
-    const elapsedSecs = params.elapsedSeconds ?? checkoutReq?.elapsedSeconds ?? 0;
-    await handleAddDebtor(
-      {
-        firstName: params.firstName,
-        lastName: params.lastName,
-        phone: params.phone,
-        amount: params.amount,
-        stationNumber: params.station.stationNumber,
-        durationSeconds: elapsedSecs,
-        note: params.note,
-      },
-      true,
-    );
-    const resolvedCustomerId = await accrueCustomerLoyalty({
-      customerId: params.customerId,
-      customerName: params.station.customerName,
-      customerPhone: params.customerPhone || params.phone,
-      saveNewCustomer: params.saveNewCustomer,
-      elapsedSeconds: elapsedSecs,
-      spentAmount: 0,
-      redeemedFreeHour: params.redeemedFreeHour,
-    });
-    if (params.amount > 0 && params.addToCreditAccount !== false) {
-      const fullName = `${params.firstName.trim()} ${params.lastName.trim()}`.trim();
-      await applyCustomerCreditMovement({
-        customerId: resolvedCustomerId,
-        allowAutoCreate: true,
-        fallbackName: fullName || params.station.customerName,
-        fallbackPhone: params.phone,
-        type: 'charge',
-        amount: params.amount,
-        paymentMethod: 'none',
-        callerPhone: '',
-        note: params.note || `بازی دستگاه ${params.station.stationNumber}`,
-        stationNumber: params.station.stationNumber,
-        requestToken: `debt_${params.station.stationNumber}_${Date.now()}`,
+    const stationNum = params.station.stationNumber;
+    if (checkoutInFlightRef.current.has(stationNum)) return;
+    checkoutInFlightRef.current.add(stationNum);
+    try {
+      const elapsedSecs = Math.max(
+        0,
+        Math.min(864000, Math.floor(Number(params.elapsedSeconds ?? checkoutReq?.elapsedSeconds ?? 0) || 0)),
+      );
+      const safeAmount = Math.max(
+        0,
+        Math.min(SCHEMA_LIMITS.MAX_AMOUNT, Math.round(Number(params.amount) || 0)),
+      );
+      stopStationAlarm(`p1:${stationNum}`);
+      stopStationAlarm(`p2:${stationNum}`);
+      cancelPendingVoiceRepeats();
+      await handleAddDebtor(
+        {
+          firstName: params.firstName,
+          lastName: params.lastName,
+          phone: params.phone,
+          amount: safeAmount,
+          stationNumber: stationNum,
+          durationSeconds: elapsedSecs,
+          note: params.note,
+        },
+        true,
+      );
+      await resetStationToIdle(stationNum);
+      setCheckoutReq(null);
+
+      let resolvedCustomerId: string | null = null;
+      try {
+        resolvedCustomerId = await accrueCustomerLoyalty({
+          customerId: params.customerId,
+          customerName: params.station.customerName,
+          customerPhone: params.customerPhone || params.phone,
+          saveNewCustomer: params.saveNewCustomer,
+          elapsedSeconds: elapsedSecs,
+          spentAmount: 0,
+          redeemedFreeHour: params.redeemedFreeHour,
+        });
+      } catch (err) {
+        console.warn('Loyalty accrual failed after debtor checkout:', err);
+      }
+      if (safeAmount > 0 && params.addToCreditAccount !== false) {
+        try {
+          const fullName = `${params.firstName.trim()} ${params.lastName.trim()}`.trim();
+          await applyCustomerCreditMovement({
+            customerId: resolvedCustomerId,
+            allowAutoCreate: true,
+            fallbackName: fullName || params.station.customerName,
+            fallbackPhone: params.phone,
+            type: 'charge',
+            amount: safeAmount,
+            paymentMethod: 'none',
+            callerPhone: '',
+            note: params.note || `بازی دستگاه ${stationNum}`,
+            stationNumber: stationNum,
+            requestToken: `debt_${stationNum}_${Date.now()}`,
+          });
+        } catch (err) {
+          console.warn('Credit movement failed after debtor checkout:', err);
+        }
+      }
+      void recordActivityAlert({
+        stationNumber: stationNum,
+        category: 'debtor',
+        actionTitle: `انتقال بدهی (${params.firstName} ${params.lastName})`,
+        details: `حساب دستگاه ${stationNum} به مبلغ ${formatToman(safeAmount)} تومان به بدهکاران منتقل شد`,
       });
+    } finally {
+      checkoutInFlightRef.current.delete(stationNum);
     }
-    await resetStationToIdle(params.station.stationNumber);
-    void recordActivityAlert({
-      stationNumber: params.station.stationNumber,
-      category: 'debtor',
-      actionTitle: `انتقال بدهی (${params.firstName} ${params.lastName})`,
-      details: `حساب دستگاه ${params.station.stationNumber} به مبلغ ${formatToman(params.amount)} تومان به بدهکاران منتقل شد`,
-    });
-    setCheckoutReq(null);
   };
 
   const handleSettleDebtor = async (
@@ -3561,6 +4610,7 @@ export default function App() {
     const settledCardId = matchedCard?.id || '';
     const settledCardLabel = matchedCard ? getCardShortLabel(matchedCard) : '';
 
+    lastDebtorsWriteAtRef.current = Date.now();
     const nextDebtors = debtorsRef.current.map((d) =>
       d.id === debtor.id
         ? {
@@ -3588,6 +4638,7 @@ export default function App() {
         settledRef: cleanedRef,
         updatedAt: serverTimestamp(),
       }).catch((err) => {
+        if (isTransientNetworkError(err)) return;
         try {
           handleFirestoreError(err, OperationType.UPDATE, path);
         } catch {
@@ -3618,6 +4669,15 @@ export default function App() {
 
     const settledDebtor = nextDebtors.find((d) => d.id === debtor.id);
     if (settledDebtor) {
+      void upsertSharedDebtor(settledDebtor);
+      void emitSharedAiEvent('debtor.settled', {
+        debtorId: settledDebtor.id,
+        name: `${settledDebtor.firstName} ${settledDebtor.lastName}`.trim(),
+        paidAmount,
+        remainingAmount: settledDebtor.amount,
+        paymentMethod: method,
+        summary: `تسویه بدهی ${settledDebtor.firstName} ${settledDebtor.lastName} (${formatToman(paidAmount)} تومان)`.trim(),
+      });
       void dispatchDebtorSyncEvent(settingsRef.current, 'debtor.settled', {
         debtor: settledDebtor,
         meta: { paidAmount, paymentMethod: method },
@@ -3633,6 +4693,7 @@ export default function App() {
   };
 
   const handleDeleteDebtor = async (debtorId: string) => {
+    lastDebtorsWriteAtRef.current = Date.now();
     const target = debtorsRef.current.find((d) => d.id === debtorId);
     const nextDebtors = debtorsRef.current.filter((d) => d.id !== debtorId);
     debtorsRef.current = nextDebtors;
@@ -3642,6 +4703,7 @@ export default function App() {
       const path = `workspaces/${activeWorkspaceId}/debtors/${debtorId}`;
       void deleteDoc(doc(db, 'workspaces', activeWorkspaceId, 'debtors', debtorId)).catch(
         (err) => {
+          if (isTransientNetworkError(err)) return;
           try {
             handleFirestoreError(err, OperationType.DELETE, path);
           } catch {
@@ -3650,7 +4712,14 @@ export default function App() {
         },
       );
     }
+    void deleteSharedDebtor(debtorId);
     if (target) {
+      void emitSharedAiEvent('debtor.deleted', {
+        debtorId,
+        name: `${target.firstName} ${target.lastName}`.trim(),
+        amount: target.amount,
+        summary: `حذف پرونده بدهکار: ${target.firstName} ${target.lastName}`.trim(),
+      });
       void dispatchDebtorSyncEvent(settingsRef.current, 'debtor.deleted', {
         debtor: target,
       });
@@ -3671,6 +4740,7 @@ export default function App() {
     for (const d of debtorsRef.current) byId.set(d.id, d);
     for (const d of imported) byId.set(d.id, d);
     const merged = Array.from(byId.values());
+    lastDebtorsWriteAtRef.current = Date.now();
     debtorsRef.current = merged;
     setDebtors(merged);
     persistDualJson(LOCAL_KEYS.DEBTORS, merged);
@@ -3707,6 +4777,9 @@ export default function App() {
           // logged
         }
       });
+    }
+    for (const d of imported.slice(0, 200)) {
+      void upsertSharedDebtor(d);
     }
   };
 
@@ -3855,24 +4928,55 @@ export default function App() {
 
   const handleSaveSettings = async (next: ShopSettings, immediate = false) => {
     const prev = settingsRef.current;
-    // Optimistic LocalStorage-first save (instant on UI and survives reload immediately)
-    settingsRef.current = next;
-    setSettings(next);
-    persistDualJson(LOCAL_KEYS.SETTINGS, next);
+    const normalizedColors = sanitizeStationColors(
+      next.stationColors,
+      prev.stationColors,
+    );
+    const normalizedNext: ShopSettings = {
+      ...next,
+      stationColors: normalizedColors,
+    };
+    const nowTs = Date.now();
+    const changedColorKeys = (['1', '2', '3', '4'] as const).filter(
+      (k) =>
+        (prev.stationColors?.[k] || DEFAULT_STATION_COLORS[k]).toLowerCase() !==
+        normalizedColors[k].toLowerCase(),
+    );
+    lastSettingsWriteAtRef.current = nowTs;
+    for (const k of changedColorKeys) {
+      lastStationColorWriteAtRef.current[k] = nowTs;
+    }
 
+    // Optimistic LocalStorage-first save (instant on UI and survives reload immediately)
+    settingsRef.current = normalizedNext;
+    setSettings(normalizedNext);
+    persistDualJson(LOCAL_KEYS.SETTINGS, normalizedNext);
+    if (changedColorKeys.length > 0) {
+      persistStationColorsLocal(normalizedColors);
+    }
+
+    const shouldFlushImmediately = immediate || changedColorKeys.length > 0;
     if (activeWorkspaceId) {
       const path = `workspaces/${activeWorkspaceId}/config/settings`;
       const writeSettings = async () => {
+        inFlightSettingsWriteCountRef.current += 1;
+        lastSettingsWriteAtRef.current = Date.now();
         try {
           await setDoc(
             doc(db, 'workspaces', activeWorkspaceId, 'config', 'settings'),
-            buildFirestoreSettingsPayload(activeWorkspaceId, next),
+            buildFirestoreSettingsPayload(activeWorkspaceId, settingsRef.current),
           );
+          lastSettingsWriteAtRef.current = Date.now();
         } catch (err) {
           handleFirestoreError(err, OperationType.WRITE, path);
+        } finally {
+          inFlightSettingsWriteCountRef.current = Math.max(
+            0,
+            inFlightSettingsWriteCountRef.current - 1,
+          );
         }
       };
-      if (immediate) {
+      if (shouldFlushImmediately) {
         cancelDebouncedWrite('settings');
         void writeSettings().catch(() => {
           // Already logged by handleFirestoreError
@@ -3961,21 +5065,74 @@ export default function App() {
   const handleChangeStationColor = (
     stationNumber: 1 | 2 | 3 | 4,
     rawColor: string,
+    immediate = true,
   ) => {
     const key = String(stationNumber) as '1' | '2' | '3' | '4';
-    const clean = sanitizeColorHex(rawColor, DEFAULT_STATION_COLORS[key]);
     const current = settingsRef.current;
-    const prevColors = current.stationColors || DEFAULT_STATION_COLORS;
-    if ((prevColors[key] || '').toLowerCase() === clean.toLowerCase()) return;
+    const prevColors = sanitizeStationColors(current.stationColors);
+    const clean = sanitizeColorHex(rawColor, prevColors[key] || DEFAULT_STATION_COLORS[key]);
+    const colorChanged = prevColors[key].toLowerCase() !== clean.toLowerCase();
+
+    if (!colorChanged && !immediate) return;
+
+    const nextColors: StationColorMap = {
+      ...prevColors,
+      [key]: clean,
+    };
     const next: ShopSettings = {
       ...current,
-      stationColors: {
-        ...DEFAULT_STATION_COLORS,
-        ...prevColors,
-        [key]: clean,
-      },
+      stationColors: nextColors,
     };
-    void handleSaveSettings(next);
+    const nowTs = Date.now();
+    lastSettingsWriteAtRef.current = nowTs;
+    lastStationColorWriteAtRef.current[key] = nowTs;
+
+    // Immediately update ref, React state, LocalStorage, and IndexedDB
+    settingsRef.current = next;
+    setSettings(next);
+    persistDualJson(LOCAL_KEYS.SETTINGS, next);
+    persistStationColorsLocal(nextColors);
+
+    if (!activeWorkspaceId) return;
+
+    const docRef = doc(db, 'workspaces', activeWorkspaceId, 'config', 'settings');
+    const path = `workspaces/${activeWorkspaceId}/config/settings`;
+    const writeStationColors = async () => {
+      inFlightSettingsWriteCountRef.current += 1;
+      lastSettingsWriteAtRef.current = Date.now();
+      const latestColors = sanitizeStationColors(settingsRef.current.stationColors);
+      try {
+        try {
+          await updateDoc(docRef, {
+            stationColors: latestColors,
+            updatedAt: serverTimestamp(),
+          });
+        } catch {
+          // Document may not exist yet or may lack legacy required fields; write full validated doc
+          await setDoc(
+            docRef,
+            buildFirestoreSettingsPayload(activeWorkspaceId, settingsRef.current),
+          );
+        }
+        lastSettingsWriteAtRef.current = Date.now();
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, path);
+      } finally {
+        inFlightSettingsWriteCountRef.current = Math.max(
+          0,
+          inFlightSettingsWriteCountRef.current - 1,
+        );
+      }
+    };
+
+    if (immediate) {
+      cancelDebouncedWrite('settings');
+      void writeStationColors().catch(() => {
+        // Already logged by handleFirestoreError
+      });
+    } else {
+      scheduleDebouncedWrite('settings', writeStationColors, 250);
+    }
   };
 
   const handleUploadCustomBgImage = (dataUrl: string) => {
@@ -4459,11 +5616,17 @@ export default function App() {
         try {
           await batch.commit();
         } catch (err) {
-          handleFirestoreError(
-            err,
-            OperationType.WRITE,
-            `workspaces/${activeWorkspaceId}/creditLedger/${ledgerEntry.id}`,
-          );
+          if (!isTransientNetworkError(err)) {
+            try {
+              handleFirestoreError(
+                err,
+                OperationType.WRITE,
+                `workspaces/${activeWorkspaceId}/creditLedger/${ledgerEntry.id}`,
+              );
+            } catch {
+              // Already logged by handleFirestoreError
+            }
+          }
           return { ok: false, error: 'ذخیره در فضای ابری با خطا مواجه شد.' };
         }
       }
@@ -4505,208 +5668,6 @@ export default function App() {
     } finally {
       inFlightCreditTokensRef.current.delete(entryId);
     }
-  };
-
-  const handleCreateCreditCustomer = async (params: {
-    name: string;
-    phone: string;
-    parentPhone: string;
-    initialType: 'none' | 'charge' | 'credit';
-    initialAmount: number;
-    note: string;
-    requestToken: string;
-  }): Promise<{ ok: boolean; error?: string; customerId?: string }> => {
-    const cleanName = params.name.trim().slice(0, SCHEMA_LIMITS.CUSTOMER_NAME_MAX);
-    const cleanPhone = toEnglishDigits(params.phone).trim().slice(0, SCHEMA_LIMITS.PHONE_MAX);
-    const cleanParent = toEnglishDigits(params.parentPhone)
-      .trim()
-      .slice(0, SCHEMA_LIMITS.PHONE_MAX);
-
-    if (!cleanName || cleanPhone.length < SCHEMA_LIMITS.PHONE_MIN) {
-      return { ok: false, error: 'نام مشتری و شماره تلفن معتبر الزامی است.' };
-    }
-
-    const duplicate = customersRef.current.find(
-      (c) => c.name.trim().toLowerCase() === cleanName.toLowerCase(),
-    );
-    if (duplicate) {
-      return { ok: false, error: `مشتری «${duplicate.name}» قبلاً در سیستم ثبت شده است.` };
-    }
-
-    if (params.initialType !== 'none' && params.initialAmount > 0) {
-      return applyCustomerCreditMovement({
-        allowAutoCreate: true,
-        fallbackName: cleanName,
-        fallbackPhone: cleanPhone,
-        parentPhone: cleanParent,
-        type: params.initialType,
-        amount: params.initialAmount,
-        paymentMethod: 'none',
-        callerPhone: '',
-        note: params.note || (params.initialType === 'charge' ? 'بدهی اولیه' : 'اعتبار اولیه'),
-        stationNumber: 0,
-        requestToken: params.requestToken,
-      });
-    }
-
-    const nowEpoch = Date.now();
-    const customerId = `cust_${nowEpoch}_${Math.random().toString(36).slice(2, 7)}`;
-    const record: CustomerRecord = {
-      id: customerId,
-      name: cleanName,
-      phone: cleanPhone,
-      parentPhone: cleanParent,
-      accountBalance: 0,
-      visitsCount: 0,
-      totalPlayedMinutes: 0,
-      loyaltyMinutes: 0,
-      totalSpent: 0,
-      freeHoursRedeemed: 0,
-      defaultDiscountPercent: 0,
-      note: '',
-      lastVisitJalali: '',
-      createdAtMs: nowEpoch,
-    };
-
-    if (activeWorkspaceId) {
-      const path = `workspaces/${activeWorkspaceId}/customers/${customerId}`;
-      try {
-        await setDoc(doc(db, 'workspaces', activeWorkspaceId, 'customers', customerId), {
-          ownerId: activeWorkspaceId,
-          name: record.name,
-          phone: record.phone,
-          parentPhone: record.parentPhone || '',
-          accountBalance: 0,
-          visitsCount: 0,
-          totalPlayedMinutes: 0,
-          loyaltyMinutes: 0,
-          totalSpent: 0,
-          freeHoursRedeemed: 0,
-          defaultDiscountPercent: 0,
-          note: '',
-          lastVisitJalali: '',
-          createdAtMs: record.createdAtMs,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, path);
-        return { ok: false, error: 'ذخیره مشتری در فضای ابری ناموفق بود.' };
-      }
-    }
-
-    customersRef.current = [record, ...customersRef.current];
-    setCustomers((prev) => [record, ...prev]);
-    void recordActivityAlert({
-      stationNumber: 0,
-      category: 'customer',
-      actionTitle: 'تعریف مشتری اعتباری',
-      details: `حساب اعتباری «${record.name}» (${record.phone}) ایجاد شد`,
-    });
-    return { ok: true, customerId };
-  };
-
-  const handleRecordCreditMovement = async (params: {
-    customerId: string;
-    type: Extract<CreditEntryType, 'charge' | 'credit'>;
-    amount: number;
-    note: string;
-    requestToken: string;
-  }) => {
-    const res = await applyCustomerCreditMovement({
-      customerId: params.customerId,
-      type: params.type,
-      amount: params.amount,
-      paymentMethod: 'none',
-      callerPhone: '',
-      note: params.note,
-      stationNumber: 0,
-      requestToken: params.requestToken,
-    });
-    if (res.ok && res.customerName && res.amount) {
-      void recordActivityAlert({
-        stationNumber: 0,
-        category: 'credit',
-        actionTitle:
-          params.type === 'charge'
-            ? `ثبت بدهی (${res.customerName})`
-            : `افزایش اعتبار (${res.customerName})`,
-        details: `${params.type === 'charge' ? 'بدهی' : 'اعتبار'} ${formatToman(res.amount)} تومان${params.note.trim() ? ` | ${params.note.trim()}` : ''}`.slice(
-          0,
-          SCHEMA_LIMITS.ALERT_DETAILS_MAX,
-        ),
-      });
-    }
-    return res;
-  };
-
-  const handleConfirmParentDeposit = async (params: {
-    customerId: string;
-    amount: number;
-    callerPhone: string;
-    paymentMethod: PaymentMethod;
-    posRef: string;
-    note: string;
-    recordInRevenue: boolean;
-    requestToken: string;
-  }) => {
-    const res = await applyCustomerCreditMovement({
-      customerId: params.customerId,
-      parentPhone: params.callerPhone,
-      type: 'parent_deposit',
-      amount: params.amount,
-      paymentMethod: params.paymentMethod,
-      posRef: params.posRef,
-      callerPhone: params.callerPhone,
-      note: params.note || 'تأیید واریز توسط اولیا با تماس تلفنی',
-      stationNumber: 0,
-      recordInRevenue: params.recordInRevenue,
-      requestToken: params.requestToken,
-    });
-    if (!res.ok || !res.customerName || !res.amount) {
-      return res;
-    }
-
-    if (settingsRef.current.soundEnabled) {
-      playActionChime('checkout');
-    }
-
-    const balAfter = res.balanceAfter ?? 0;
-    const balanceSummary =
-      balAfter === 0
-        ? 'مانده جدید: تسویه‌شده'
-        : balAfter < 0
-          ? `باقی‌مانده بدهی: ${formatToman(Math.abs(balAfter))} تومان`
-          : `اعتبار (طلبکار): +${formatToman(balAfter)} تومان`;
-
-    const fullMsg = `واریز ${formatToman(res.amount)} تومان از طرف ${res.customerName} تأیید و از حساب او کسر شد`;
-    const fitsTitle = fullMsg.length <= SCHEMA_LIMITS.ALERT_TITLE_MAX;
-    const actionTitle = fitsTitle
-      ? fullMsg
-      : `تأیید واریز ${formatToman(res.amount)} تومان — ${res.customerName}`.slice(
-          0,
-          SCHEMA_LIMITS.ALERT_TITLE_MAX,
-        );
-    const details = [
-      !fitsTitle ? fullMsg : '',
-      balanceSummary,
-      params.callerPhone ? `تماس اولیا: ${params.callerPhone}` : '',
-      params.note.trim(),
-    ]
-      .filter(Boolean)
-      .join(' | ')
-      .slice(0, SCHEMA_LIMITS.ALERT_DETAILS_MAX);
-
-    const createdAlert = await recordActivityAlert({
-      stationNumber: 0,
-      category: 'credit',
-      actionTitle,
-      details,
-    });
-    setLiveToastAlerts((prev) =>
-      [createdAlert, ...prev.filter((item) => item.id !== createdAlert.id)].slice(0, 4),
-    );
-    return res;
   };
 
   const handleAddExpense = async (params: {
@@ -6022,11 +6983,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => {
-                        if (isCreditToast) {
-                          setShowCreditModal(true);
-                        } else {
-                          requestOpenSettings('alerts');
-                        }
+                        requestOpenSettings('alerts');
                         setLiveToastAlerts((prev) =>
                           prev.filter((item) => item.id !== alertItem.id),
                         );
@@ -6115,12 +7072,13 @@ export default function App() {
             >
               {/* Live Hourly Rates, Jalali Clock, PC/Phone Sync & Quick Appearance Bar */}
               <div
-                className="glass-card-surface border border-white/35 dark:border-white/20 rounded-2xl px-3 sm:px-4 py-2.5 sm:py-3 space-y-2.5 sm:space-y-3 w-full max-w-full min-w-0 overflow-hidden"
+                className="glass-card-surface border border-white/35 dark:border-white/20 rounded-2xl px-3 sm:px-4 py-2 sm:py-2.5 space-y-2 w-full max-w-full min-w-0 overflow-visible"
                 style={{ backgroundColor: isDark ? surface.cardBg : surface.lightCardBg }}
               >
-                <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4 text-xs sm:text-sm min-w-0">
+                {/* Row 1: Hourly Rates on right + Standalone AI Robot Mascot on left (right under «خروج از حساب») */}
+                <div className="flex items-center justify-between gap-3 min-w-0">
                   {/* Hourly Rates */}
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 sm:gap-3.5 text-slate-800 dark:text-slate-200 min-w-0">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 sm:gap-3.5 text-xs sm:text-sm text-slate-800 dark:text-slate-200 min-w-0">
                     <span className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300 font-semibold">
                       <Gamepad2 className="w-4 h-4" style={{ color: accent }} />
                       <span>تعرفه ساعتی:</span>
@@ -6162,12 +7120,41 @@ export default function App() {
                     </span>
                   </div>
 
-                  {/* Jalali Clock, Live PC/Phone Sync & Quick Color/Theme Toggle */}
-                  <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 min-w-0">
-                    <div className="inline-flex items-center gap-1.5 font-digits text-xs sm:text-sm text-slate-800 dark:text-slate-100 font-bold">
-                      <Clock className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
-                      <span>{todayStamp.jalaliDate} · {todayStamp.jalaliTime}</span>
-                    </div>
+                  {/* Standalone clickable AI robot character directly under Sign Out (left side in RTL) */}
+                  <button
+                    type="button"
+                    onClick={handleOpenAiAssistant}
+                    aria-label="دستیار هوش مصنوعی"
+                    title="کلیک برای رفرش داده‌ها، همگام‌سازی دفتر بدهکاران و گفتگوی هوش مصنوعی"
+                    className="group relative inline-flex flex-col items-center justify-center shrink-0 sm:ml-4 bg-transparent border-0 p-0.5 rounded-full transition-transform duration-200 hover:scale-110 active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/70 cursor-pointer"
+                  >
+                    <AiRobotAvatar
+                      mood={
+                        aiRefreshing
+                          ? 'thinking'
+                          : !isOnline
+                            ? 'error'
+                            : showAiModal || aiMood === 'thinking'
+                              ? aiMood
+                              : 'idle'
+                      }
+                      size="md"
+                      accentColor={accent}
+                    />
+                    {aiRefreshing || aiMood === 'thinking' ? (
+                      <span className="pointer-events-none absolute -bottom-3 left-1/2 -translate-x-1/2 z-[10] text-[9px] font-bold text-sky-600 dark:text-sky-300 leading-none whitespace-nowrap drop-shadow-[0_0_8px_rgba(56,189,248,0.65)]">
+                        در حال بررسی...
+                      </span>
+                    ) : null}
+                  </button>
+                </div>
+
+                {/* Row 2: Jalali Clock, Live PC/Phone Sync & Quick Color/Theme Toggle */}
+                <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 text-xs sm:text-sm min-w-0 pt-2 border-t border-slate-200/50 dark:border-white/10">
+                  <div className="inline-flex items-center gap-1.5 font-digits text-xs sm:text-sm text-slate-800 dark:text-slate-100 font-bold">
+                    <Clock className="w-3.5 h-3.5 text-slate-600 dark:text-slate-300" />
+                    <span>{todayStamp.jalaliDate} · {todayStamp.jalaliTime}</span>
+                  </div>
                     <button
                       type="button"
                       onClick={() => setShowSyncModal(true)}
@@ -6207,19 +7194,6 @@ export default function App() {
                       {waitlist.length > 0 ? (
                         <span className="font-digits px-1.5 py-0.2 rounded bg-amber-500 text-slate-950 text-[10px] font-black leading-4">
                           {waitlist.length}
-                        </span>
-                      ) : null}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowCreditModal(true)}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-200/75 dark:bg-white/5 hover:bg-slate-300/80 dark:hover:bg-white/10 border border-slate-300/80 dark:border-white/15 text-[11px] sm:text-xs text-slate-800 dark:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
-                    >
-                      <Wallet className="w-3.5 h-3.5" style={{ color: accent }} />
-                      <span>حساب اعتباری</span>
-                      {customers.some((c) => (c.accountBalance || 0) < 0) ? (
-                        <span className="font-digits px-1.5 py-0.2 rounded bg-amber-500 text-slate-950 text-[10px] font-black leading-4">
-                          {customers.filter((c) => (c.accountBalance || 0) < 0).length}
                         </span>
                       ) : null}
                     </button>
@@ -6278,7 +7252,6 @@ export default function App() {
                       />
                       <span>{liteMode ? 'حالت سبک: روشن' : 'حالت سبک'}</span>
                     </button>
-                  </div>
                 </div>
 
                 {/* Quick Inline Color & Surface Customizer */}
@@ -6557,6 +7530,9 @@ export default function App() {
                   onSettleDebtor={handleSettleDebtor}
                   onDeleteDebtor={handleDeleteDebtor}
                   onImportDebtors={handleImportDebtors}
+                  sharedAiEvents={sharedAiEvents}
+                  onSyncAllDebtorsToShared={handleSyncAllDebtorsToShared}
+                  onEmitSharedAiEvent={emitSharedAiEvent}
                   revenueOverrides={dailyRevenueOverrides}
                   onSaveRevenueOverride={handleSaveDailyRevenueOverride}
                   onAddExpense={handleAddExpense}
@@ -6625,20 +7601,6 @@ export default function App() {
             onCreateTournament={handleCreateTournament}
             onUpdateTournament={handleUpdateTournament}
             onDeleteTournament={handleDeleteTournament}
-          />
-        ) : null}
-
-        {showCreditModal ? (
-          <CreditAccountsModal
-            open={showCreditModal}
-            onClose={() => setShowCreditModal(false)}
-            settings={settings}
-            customers={customers}
-            creditLedger={creditLedger}
-            alerts={alerts}
-            onCreateCustomer={handleCreateCreditCustomer}
-            onRecordMovement={handleRecordCreditMovement}
-            onConfirmParentDeposit={handleConfirmParentDeposit}
           />
         ) : null}
 
@@ -6716,6 +7678,49 @@ export default function App() {
             }}
             onLinkShopId={handleLinkShopId}
           />
+        ) : null}
+
+        {showAiModal ? (
+          <div
+            className="fixed inset-0 z-[75] flex items-center justify-center p-2.5 sm:p-5 bg-slate-950/60 backdrop-blur-md"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setShowAiModal(false);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') setShowAiModal(false);
+            }}
+            role="dialog"
+            aria-modal="true"
+            aria-label="دستیار هوش مصنوعی"
+          >
+            <div className="w-full max-w-4xl max-h-[92vh] overflow-y-auto rounded-3xl border border-white/30 dark:border-white/20 bg-white/80 dark:bg-[#0b1220]/88 backdrop-blur-2xl shadow-[0_24px_80px_rgba(0,0,0,0.45),0_0_40px_rgba(14,165,233,0.18)] p-3 sm:p-5">
+              <AiAssistantPanel
+                debtors={debtors}
+                transactions={transactions}
+                expenses={expenses}
+                dailyCostPerConsole={settings.dailyCostPerConsole}
+                revenueOverrides={dailyRevenueOverrides}
+                activeStationsCount={stations.filter((s) => s.status !== 'idle').length}
+                sharedEvents={sharedAiEvents}
+                themeColor={accent}
+                isSignedIn={Boolean(uid)}
+                isOnline={isOnline}
+                isRefreshingData={aiRefreshing}
+                lastSyncedLabel={aiLastSyncedLabel}
+                onMoodChange={setAiMood}
+                onRefreshAllData={handleRefreshAllAndSyncShared}
+                onClose={() => {
+                  setShowAiModal(false);
+                  setAiMood(isOnline ? 'idle' : 'error');
+                }}
+                onAddDebtor={handleAddDebtor}
+                onEditDebtor={handleEditDebtor}
+                onSettleDebtor={handleSettleDebtor}
+                onSyncAllDebtorsToShared={handleSyncAllDebtorsToShared}
+                onEmitSharedAiEvent={emitSharedAiEvent}
+              />
+            </div>
+          </div>
         ) : null}
       </Suspense>
 

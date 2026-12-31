@@ -35,6 +35,8 @@ import {
   formatDurationHMS,
   formatToman,
   getJalaliStamp,
+  normalizeJalaliDateInput,
+  normalizeJalaliTimeInput,
   toEnglishDigits,
 } from '../utils/jalali';
 import {
@@ -57,6 +59,8 @@ interface DebtorsPanelProps {
     amount: number;
     stationNumber: 0 | 1 | 2 | 3 | 4;
     durationSeconds?: number;
+    jalaliDate?: string;
+    jalaliTime?: string;
     note: string;
   }) => Promise<void>;
   onEditDebtor?: (
@@ -69,6 +73,8 @@ interface DebtorsPanelProps {
       originalAmount: number;
       stationNumber: 0 | 1 | 2 | 3 | 4;
       durationSeconds: number;
+      jalaliDate?: string;
+      jalaliTime?: string;
       note: string;
     },
   ) => Promise<void>;
@@ -93,17 +99,22 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
   onSettleDebtor,
   onDeleteDebtor,
 }) => {
+  const initialStamp = useMemo(() => getJalaliStamp(new Date()), []);
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
   const [phone, setPhone] = useState('');
   const [amount, setAmount] = useState('');
   const [stationNumber, setStationNumber] = useState<0 | 1 | 2 | 3 | 4>(0);
   const [durationMinutes, setDurationMinutes] = useState('');
+  const [customDate, setCustomDate] = useState(initialStamp.jalaliDate);
+  const [customTime, setCustomTime] = useState(initialStamp.jalaliTime);
   const [note, setNote] = useState('');
+  const [createBusy, setCreateBusy] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [filterStatus, setFilterStatus] = useState<'all' | 'open' | 'paid'>('open');
   const [formError, setFormError] = useState('');
   const [settlingId, setSettlingId] = useState<string | null>(null);
+  const [settleBusy, setSettleBusy] = useState(false);
   const [partialAmount, setPartialAmount] = useState<string>('');
   const [settleMethod, setSettleMethod] = useState<PaymentMethod>('cash');
   const [settleRef, setSettleRef] = useState<string>('');
@@ -115,14 +126,26 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
   const [editAmount, setEditAmount] = useState('');
   const [editStationNumber, setEditStationNumber] = useState<0 | 1 | 2 | 3 | 4>(0);
   const [editDurationMinutes, setEditDurationMinutes] = useState('');
+  const [editDate, setEditDate] = useState('');
+  const [editTime, setEditTime] = useState('');
   const [editNote, setEditNote] = useState('');
   const [editError, setEditError] = useState('');
   const [editSaving, setEditSaving] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [reminderId, setReminderId] = useState<string | null>(null);
   const [reminderText, setReminderText] = useState<string>('');
   const [copiedReminderId, setCopiedReminderId] = useState<string | null>(null);
 
   const nowStamp = getJalaliStamp(new Date());
+
+  const openCount = useMemo(
+    () => debtors.filter((d) => d.status !== 'paid').length,
+    [debtors],
+  );
+  const paidCount = useMemo(
+    () => debtors.filter((d) => d.status === 'paid').length,
+    [debtors],
+  );
 
   const totalOpenDebt = useMemo(
     () =>
@@ -142,13 +165,15 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
       return (
         fullName.includes(q) ||
         toEnglishDigits(d.phone).includes(q) ||
-        d.jalaliDate.includes(q)
+        d.jalaliDate.includes(q) ||
+        (d.note || '').toLowerCase().includes(q)
       );
     });
   }, [debtors, filterStatus, searchQuery]);
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (createBusy) return;
     setFormError('');
     const numAmount = Number(toEnglishDigits(amount).replace(/[^\d]/g, '')) || 0;
     const cleanPhone = toEnglishDigits(phone).trim();
@@ -161,25 +186,50 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
       setFormError('مبلغ بدهی معتبر وارد کنید.');
       return;
     }
+    const freshStamp = getJalaliStamp(new Date());
+    const finalDate = customDate.trim()
+      ? normalizeJalaliDateInput(customDate)
+      : freshStamp.jalaliDate;
+    if (!finalDate) {
+      setFormError('تاریخ شمسی نامعتبر است (فرمت صحیح: 1404/01/15).');
+      return;
+    }
+    const finalTime = customTime.trim()
+      ? normalizeJalaliTimeInput(customTime)
+      : freshStamp.jalaliTime;
+    if (!finalTime) {
+      setFormError('ساعت نامعتبر است (فرمت صحیح: 14:30 یا 14:30:00).');
+      return;
+    }
     const mins = Number(toEnglishDigits(durationMinutes).replace(/[^\d]/g, '')) || 0;
 
-    await onAddDebtor({
-      firstName: firstName.trim().slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
-      lastName: lastName.trim().slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
-      phone: cleanPhone.slice(0, SCHEMA_LIMITS.PHONE_MAX),
-      amount: numAmount,
-      stationNumber,
-      durationSeconds: mins > 0 ? Math.min(86400 * 7, mins * 60) : 0,
-      note: note.trim().slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
-    });
+    setCreateBusy(true);
+    try {
+      await onAddDebtor({
+        firstName: firstName.trim().slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
+        lastName: lastName.trim().slice(0, SCHEMA_LIMITS.LAST_NAME_MAX),
+        phone: cleanPhone.slice(0, SCHEMA_LIMITS.PHONE_MAX),
+        amount: numAmount,
+        stationNumber,
+        durationSeconds: mins > 0 ? Math.min(86400 * 7, mins * 60) : 0,
+        jalaliDate: finalDate,
+        jalaliTime: finalTime,
+        note: note.trim().slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
+      });
 
-    setFirstName('');
-    setLastName('');
-    setPhone('');
-    setAmount('');
-    setStationNumber(0);
-    setDurationMinutes('');
-    setNote('');
+      const resetStamp = getJalaliStamp(new Date());
+      setFirstName('');
+      setLastName('');
+      setPhone('');
+      setAmount('');
+      setStationNumber(0);
+      setDurationMinutes('');
+      setCustomDate(resetStamp.jalaliDate);
+      setCustomTime(resetStamp.jalaliTime);
+      setNote('');
+    } finally {
+      setCreateBusy(false);
+    }
   };
 
   const glassCard =
@@ -334,6 +384,35 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
             </label>
           </div>
 
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
+                تاریخ شمسی
+              </span>
+              <input
+                type="text"
+                dir="ltr"
+                value={customDate}
+                onChange={(e) => setCustomDate(toEnglishDigits(e.target.value))}
+                placeholder={nowStamp.jalaliDate}
+                className={`w-full ${glassInput} px-3 py-2 text-xs font-digits text-center`}
+              />
+            </label>
+            <label className="block">
+              <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
+                ساعت (اختیاری)
+              </span>
+              <input
+                type="text"
+                dir="ltr"
+                value={customTime}
+                onChange={(e) => setCustomTime(toEnglishDigits(e.target.value))}
+                placeholder={nowStamp.jalaliTime}
+                className={`w-full ${glassInput} px-3 py-2 text-xs font-digits text-center`}
+              />
+            </label>
+          </div>
+
           <label className="block">
             <span className="block text-xs text-slate-700 dark:text-slate-300 mb-1">
               توضیحات (اختیاری)
@@ -356,7 +435,8 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
 
           <button
             type="submit"
-            className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition-all active:scale-95 cursor-pointer shadow-sm"
+            disabled={createBusy}
+            className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition-all active:scale-95 cursor-pointer shadow-sm disabled:opacity-50"
           >
             <Plus className="w-4 h-4" />
             <span>ثبت در دفتر بدهکاران</span>
@@ -380,9 +460,9 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
             <div className="flex items-center gap-1 p-1 bg-slate-200/80 dark:bg-black/40 rounded-xl border border-slate-300/80 dark:border-white/10">
               {(
                 [
-                  { id: 'all', label: 'همه' },
-                  { id: 'open', label: 'تسویه‌نشده' },
-                  { id: 'paid', label: 'تسویه‌شده' },
+                  { id: 'all', label: `همه (${debtors.length})` },
+                  { id: 'open', label: `تسویه‌نشده (${openCount})` },
+                  { id: 'paid', label: `تسویه‌شده (${paidCount})` },
                 ] as const
               ).map((tab) => (
                 <button
@@ -505,46 +585,55 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                             <div className="text-[11px] text-slate-600 dark:text-slate-400 font-digits">
                               از {formatToman(d.originalAmount)}
                             </div>
+                          ) : d.status === 'paid' && d.originalAmount > 0 ? (
+                            <div className="text-[11px] text-slate-600 dark:text-slate-400 font-digits">
+                              {formatToman(d.originalAmount)} تومان
+                            </div>
                           ) : null}
                         </div>
 
+                        {onEditDebtor ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isEditing) {
+                                setEditingId(null);
+                              } else {
+                                setReminderId(null);
+                                setSettlingId(null);
+                                setConfirmDeleteId(null);
+                                setEditingId(d.id);
+                                setEditFirstName(d.firstName);
+                                setEditLastName(d.lastName || '');
+                                setEditPhone(d.phone || '');
+                                setEditAmount(
+                                  String(d.status === 'paid' ? d.originalAmount : d.amount),
+                                );
+                                setEditStationNumber(d.stationNumber);
+                                setEditDurationMinutes(
+                                  d.durationSeconds && d.durationSeconds > 0
+                                    ? String(Math.round(d.durationSeconds / 60))
+                                    : '',
+                                );
+                                setEditDate(d.jalaliDate || '');
+                                setEditTime(d.jalaliTime || '');
+                                setEditNote(d.note || '');
+                                setEditError('');
+                              }
+                            }}
+                            title="ویرایش بدهکار"
+                            className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
+                              isEditing
+                                ? 'bg-amber-500/25 border-amber-500 text-amber-800 dark:text-amber-200'
+                                : 'border-slate-300/60 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-amber-600 dark:hover:text-amber-300 hover:bg-amber-500/10'
+                            }`}
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                        ) : null}
+
                         {d.status !== 'paid' ? (
                           <>
-                            {onEditDebtor ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (isEditing) {
-                                    setEditingId(null);
-                                  } else {
-                                    setReminderId(null);
-                                    setSettlingId(null);
-                                    setEditingId(d.id);
-                                    setEditFirstName(d.firstName);
-                                    setEditLastName(d.lastName || '');
-                                    setEditPhone(d.phone || '');
-                                    setEditAmount(String(d.amount));
-                                    setEditStationNumber(d.stationNumber);
-                                    setEditDurationMinutes(
-                                      d.durationSeconds && d.durationSeconds > 0
-                                        ? String(Math.round(d.durationSeconds / 60))
-                                        : '',
-                                    );
-                                    setEditNote(d.note || '');
-                                    setEditError('');
-                                  }
-                                }}
-                                title="ویرایش بدهکار"
-                                className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
-                                  isEditing
-                                    ? 'bg-amber-500/25 border-amber-500 text-amber-800 dark:text-amber-200'
-                                    : 'border-slate-300/60 dark:border-white/10 text-slate-600 dark:text-slate-300 hover:text-amber-600 dark:hover:text-amber-300 hover:bg-amber-500/10'
-                                }`}
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                              </button>
-                            ) : null}
-
                             {d.phone ? (
                               <button
                                 type="button"
@@ -554,6 +643,7 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                                   } else {
                                     setSettlingId(null);
                                     setEditingId(null);
+                                    setConfirmDeleteId(null);
                                     setReminderId(d.id);
                                     setCopiedReminderId(null);
                                     setReminderText(
@@ -586,6 +676,7 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                                 } else {
                                   setReminderId(null);
                                   setEditingId(null);
+                                  setConfirmDeleteId(null);
                                   setSettlingId(d.id);
                                   setPartialAmount(String(d.amount));
                                   setSettleMethod('cash');
@@ -601,14 +692,41 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                           </>
                         ) : null}
 
-                        <button
-                          type="button"
-                          onClick={() => onDeleteDebtor(d.id)}
-                          title="حذف ردیف"
-                          className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 dark:hover:bg-red-950/30 transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
+                        {confirmDeleteId === d.id ? (
+                          <div className="inline-flex items-center gap-1 bg-rose-500/15 border border-rose-500/45 rounded-lg px-1.5 py-1">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                setConfirmDeleteId(null);
+                                await onDeleteDebtor(d.id);
+                              }}
+                              className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold cursor-pointer"
+                            >
+                              حذف شود
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="px-1.5 py-0.5 rounded text-[11px] text-slate-700 dark:text-slate-200 hover:bg-black/10 cursor-pointer"
+                            >
+                              لغو
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingId(null);
+                              setSettlingId(null);
+                              setReminderId(null);
+                              setConfirmDeleteId(d.id);
+                            }}
+                            title="حذف ردیف"
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-red-600 dark:hover:text-red-400 hover:bg-red-500/10 dark:hover:bg-red-950/30 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -696,13 +814,29 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                           />
                           <input
                             type="text"
-                            maxLength={SCHEMA_LIMITS.DEBTOR_NOTE_MAX}
-                            value={editNote}
-                            onChange={(e) => setEditNote(e.target.value)}
-                            placeholder="توضیحات"
-                            className={`col-span-2 ${glassInput} px-2.5 py-1.5 text-xs`}
+                            dir="ltr"
+                            value={editDate}
+                            onChange={(e) => setEditDate(toEnglishDigits(e.target.value))}
+                            placeholder="تاریخ (1404/01/15)"
+                            className={`${glassInput} px-2.5 py-1.5 text-xs font-digits text-center`}
+                          />
+                          <input
+                            type="text"
+                            dir="ltr"
+                            value={editTime}
+                            onChange={(e) => setEditTime(toEnglishDigits(e.target.value))}
+                            placeholder="ساعت (14:30:00)"
+                            className={`${glassInput} px-2.5 py-1.5 text-xs font-digits text-center`}
                           />
                         </div>
+                        <input
+                          type="text"
+                          maxLength={SCHEMA_LIMITS.DEBTOR_NOTE_MAX}
+                          value={editNote}
+                          onChange={(e) => setEditNote(e.target.value)}
+                          placeholder="توضیحات"
+                          className={`w-full ${glassInput} px-2.5 py-1.5 text-xs`}
+                        />
                         {editError ? (
                           <div className="text-[11px] text-rose-600 dark:text-rose-300 font-semibold">
                             {editError}
@@ -726,6 +860,22 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                                 setEditError('مبلغ بدهی معتبر وارد کنید.');
                                 return;
                               }
+                              const normDate = normalizeJalaliDateInput(editDate);
+                              if (!normDate) {
+                                setEditError(
+                                  'تاریخ شمسی نامعتبر است (فرمت صحیح: 1404/01/15).',
+                                );
+                                return;
+                              }
+                              const normTime = editTime.trim()
+                                ? normalizeJalaliTimeInput(editTime)
+                                : d.jalaliTime;
+                              if (!normTime) {
+                                setEditError(
+                                  'ساعت نامعتبر است (فرمت صحیح: 14:30 یا 14:30:00).',
+                                );
+                                return;
+                              }
                               const mins =
                                 Number(
                                   toEnglishDigits(editDurationMinutes).replace(
@@ -736,6 +886,7 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                               setEditSaving(true);
                               setEditError('');
                               try {
+                                const isPaidRow = d.status === 'paid';
                                 await onEditDebtor(d.id, {
                                   firstName: fn.slice(0, SCHEMA_LIMITS.FIRST_NAME_MAX),
                                   lastName: editLastName
@@ -744,11 +895,15 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                                   phone: toEnglishDigits(editPhone)
                                     .trim()
                                     .slice(0, SCHEMA_LIMITS.PHONE_MAX),
-                                  amount: nextAmt,
-                                  originalAmount: Math.max(d.originalAmount, nextAmt),
+                                  amount: isPaidRow ? 0 : nextAmt,
+                                  originalAmount: isPaidRow
+                                    ? nextAmt
+                                    : Math.max(d.originalAmount, nextAmt),
                                   stationNumber: editStationNumber,
                                   durationSeconds:
                                     mins > 0 ? Math.min(86400 * 7, mins * 60) : 0,
+                                  jalaliDate: normDate,
+                                  jalaliTime: normTime,
                                   note: editNote
                                     .trim()
                                     .slice(0, SCHEMA_LIMITS.DEBTOR_NOTE_MAX),
@@ -881,7 +1036,9 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
 
                           <button
                             type="button"
+                            disabled={settleBusy}
                             onClick={async () => {
+                              if (settleBusy) return;
                               const pay = Math.min(
                                 d.amount,
                                 Math.max(
@@ -902,17 +1059,22 @@ export const DebtorsPanel: React.FC<DebtorsPanelProps> = ({
                                 settleMethod === 'card_to_card'
                                   ? settleCardId || bankCards[0]?.id || ''
                                   : '';
-                              await onSettleDebtor(
-                                d,
-                                pay,
-                                settleMethod,
-                                cleanedRef,
-                                chosenCardId || undefined,
-                              );
-                              setSettlingId(null);
-                              setSettleRef('');
+                              setSettleBusy(true);
+                              try {
+                                await onSettleDebtor(
+                                  d,
+                                  pay,
+                                  settleMethod,
+                                  cleanedRef,
+                                  chosenCardId || undefined,
+                                );
+                                setSettlingId(null);
+                                setSettleRef('');
+                              } finally {
+                                setSettleBusy(false);
+                              }
                             }}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-all active:scale-95 cursor-pointer"
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-all active:scale-95 cursor-pointer disabled:opacity-50"
                           >
                             <CheckCircle2 className="w-3.5 h-3.5" />
                             <span>

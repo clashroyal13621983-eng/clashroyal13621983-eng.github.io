@@ -128,7 +128,9 @@ export const DEFAULT_STATION_COLORS: StationColorMap = {
 
 export const STATION_ACCENT_SWATCHES: { color: string; label: string }[] = [
   { color: '#10b981', label: 'سبز' },
+  { color: '#84cc16', label: 'لیمویی' },
   { color: '#14b8a6', label: 'فیروزه‌ای' },
+  { color: '#06b6d4', label: 'فیروزه روشن' },
   { color: '#3b82f6', label: 'آبی' },
   { color: '#6366f1', label: 'نیلی' },
   { color: '#a855f7', label: 'بنفش' },
@@ -136,7 +138,7 @@ export const STATION_ACCENT_SWATCHES: { color: string; label: string }[] = [
   { color: '#f43f5e', label: 'قرمز' },
   { color: '#f97316', label: 'نارنجی' },
   { color: '#f59e0b', label: 'کهربایی' },
-  { color: '#06b6d4', label: 'فیروزه روشن' },
+  { color: '#eab308', label: 'زرد' },
 ];
 
 export interface BankCardConfig {
@@ -976,9 +978,33 @@ export interface DebtorRecord {
   jalaliTime: string;
   status: DebtorStatus;
   note: string;
+  dueDate?: string;
+  sourceProgram?: 'mrfifa' | 'debtor_ledger';
+  lastUpdatedBy?: string;
   settledMethod?: PaymentMethod | 'none';
   settledCardId?: string;
   settledRef?: string;
+}
+
+export interface SharedAiEventRecord {
+  id: string;
+  type: string;
+  payload: string;
+  sourceProgram: 'mrfifa' | 'debtor_ledger';
+  lastUpdatedBy?: string;
+  createdAtMs: number;
+}
+
+export interface AiProposedDebtorAction {
+  kind: 'add_debt' | 'edit_debt' | 'settle_debt';
+  debtorId?: string;
+  firstName: string;
+  lastName: string;
+  amount: number;
+  previousAmount?: number;
+  paymentMethod?: 'cash' | 'pos' | 'card_to_card';
+  note: string;
+  reason: string;
 }
 
 export type AlertCategory =

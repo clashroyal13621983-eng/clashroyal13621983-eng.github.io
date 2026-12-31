@@ -881,6 +881,52 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "jalaliDate", "dataJson", "updatedAt"]
+    },
+    "SharedDebtor": {
+      "title": "SharedDebtor",
+      "description": "Shared debtor record synchronized between MRFIFA GAME and the standalone debtor ledger app, scoped by ownerId.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "firstName": { "type": "string", "maxLength": 60 },
+        "lastName": { "type": "string", "maxLength": 60 },
+        "phone": { "type": "string", "maxLength": 20 },
+        "amount": { "type": "number", "minimum": 0 },
+        "originalAmount": { "type": "number", "minimum": 0 },
+        "stationNumber": { "type": "number", "enum": [0, 1, 2, 3, 4] },
+        "durationSeconds": { "type": "number", "minimum": 0 },
+        "jalaliDate": { "type": "string", "maxLength": 16 },
+        "jalaliTime": { "type": "string", "maxLength": 12 },
+        "dueDate": { "type": "string", "maxLength": 16 },
+        "status": { "type": "string", "enum": ["unpaid", "partial", "paid"] },
+        "note": { "type": "string", "maxLength": 150 },
+        "settledMethod": { "type": "string", "enum": ["none", "cash", "pos", "card_to_card"] },
+        "settledCardId": { "type": "string", "maxLength": 64 },
+        "settledRef": { "type": "string", "maxLength": 60 },
+        "sourceProgram": { "type": "string", "enum": ["mrfifa", "debtor_ledger"] },
+        "lastUpdatedBy": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ownerId", "firstName", "lastName", "phone", "amount", "originalAmount",
+        "stationNumber", "jalaliDate", "jalaliTime", "status", "note",
+        "sourceProgram", "createdAt", "updatedAt"
+      ]
+    },
+    "SharedAiEvent": {
+      "title": "SharedAiEvent",
+      "description": "Cross-app AI and debtor synchronization event exchanged between MRFIFA GAME and the standalone debtor ledger app.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string" },
+        "type": { "type": "string", "maxLength": 60 },
+        "payload": { "type": "string", "maxLength": 4000 },
+        "sourceProgram": { "type": "string", "enum": ["mrfifa", "debtor_ledger"] },
+        "lastUpdatedBy": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "type", "payload", "sourceProgram", "createdAt"]
     }
   },
   "firestore": {
@@ -967,6 +1013,18 @@
         "$ref": "#/entities/DailyRevenueOverride"
       },
       "description": "Daily per-device revenue reconciliation overrides and manual profit entries synced across devices."
+    },
+    "/shared_debtors/{debtorId}": {
+      "schema": {
+        "$ref": "#/entities/SharedDebtor"
+      },
+      "description": "Shared debtor ledger synced bidirectionally between MRFIFA GAME and the standalone debtor ledger app."
+    },
+    "/shared_ai_events/{eventId}": {
+      "schema": {
+        "$ref": "#/entities/SharedAiEvent"
+      },
+      "description": "Shared cross-app AI events stream linking MRFIFA GAME and the standalone debtor ledger app."
     }
   }
 }

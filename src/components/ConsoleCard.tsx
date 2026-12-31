@@ -50,6 +50,7 @@ import {
   toEnglishDigits,
 } from '../utils/jalali';
 import { playEndAlarm } from '../utils/sound';
+import { sanitizeColorHex } from '../utils/localPersistence';
 import { getContrastTextColor, hexToRgba } from '../utils/theme';
 
 export interface PrepaymentPayload {
@@ -108,7 +109,11 @@ interface ConsoleCardProps {
   onClearStationBuffet?: (stationNumber: 1 | 2 | 3 | 4) => void;
   onOpenBuffetForStation?: (stationNumber: 1 | 2 | 3 | 4) => void;
   onRequestTransfer?: (stationNumber: 1 | 2 | 3 | 4) => void;
-  onChangeStationColor?: (stationNumber: 1 | 2 | 3 | 4, color: string) => void;
+  onChangeStationColor?: (
+    stationNumber: 1 | 2 | 3 | 4,
+    color: string,
+    immediate?: boolean,
+  ) => void;
   onRequestCheckout: (
     station: StationState,
     method: PaymentMethod | 'debt' | 'pos_debt',
@@ -387,11 +392,10 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
   }, [station.status, station.controllers]);
 
   const stationKey = String(station.stationNumber) as '1' | '2' | '3' | '4';
-  const accent =
-    settings.stationColors?.[stationKey] ||
-    DEFAULT_STATION_COLORS[stationKey] ||
-    settings.themeColor ||
-    '#10b981';
+  const accent = sanitizeColorHex(
+    settings.stationColors?.[stationKey],
+    DEFAULT_STATION_COLORS[stationKey] || settings.themeColor || '#10b981',
+  );
   const accentFg = getContrastTextColor(accent);
   const titleSizeClass =
     STATION_TITLE_SIZE_OPTIONS.find((opt) => opt.id === settings.stationTitleSize)
@@ -2117,6 +2121,7 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                       onChangeStationColor(
                         station.stationNumber,
                         DEFAULT_STATION_COLORS[stationKey],
+                        true,
                       )
                     }
                     title="بازنشانی به رنگ پیش‌فرض"
@@ -2146,7 +2151,7 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                       title={swatch.label}
                       aria-label={`رنگ ${swatch.label}`}
                       onClick={() =>
-                        onChangeStationColor(station.stationNumber, swatch.color)
+                        onChangeStationColor(station.stationNumber, swatch.color, true)
                       }
                       style={{
                         backgroundColor: swatch.color,
@@ -2167,13 +2172,12 @@ export const ConsoleCard: React.FC<ConsoleCardProps> = ({
                 >
                   <input
                     type="color"
-                    value={
-                      /^#[0-9a-fA-F]{6}$/.test(accent)
-                        ? accent
-                        : DEFAULT_STATION_COLORS[stationKey]
-                    }
+                    value={accent}
                     onChange={(e) =>
-                      onChangeStationColor(station.stationNumber, e.target.value)
+                      onChangeStationColor(station.stationNumber, e.target.value, false)
+                    }
+                    onBlur={(e) =>
+                      onChangeStationColor(station.stationNumber, e.target.value, true)
                     }
                     className="w-3.5 h-3.5 rounded-sm border-0 bg-transparent p-0 cursor-pointer"
                   />
