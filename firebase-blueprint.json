@@ -2,1029 +2,654 @@
   "entities": {
     "ShopSettings": {
       "title": "ShopSettings",
-      "description": "Hourly console pricing rates, daily console overhead cost, POS terminal configuration, alarm sound settings, and UI color theme for mrfifa.",
+      "description": "Shop profile and display preferences owned by a single authenticated shopkeeper.",
       "type": "object",
       "properties": {
         "ownerId": {
           "type": "string",
-          "description": "Authenticated shop owner UID.",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the shop owner."
         },
-        "rate2Controllers": {
-          "type": "number",
-          "description": "Hourly rate in Toman for 1 and 2 controllers."
-        },
-        "rate3Controllers": {
-          "type": "number",
-          "description": "Hourly rate in Toman for 3 controllers."
-        },
-        "rate4Controllers": {
-          "type": "number",
-          "description": "Hourly rate in Toman for 4 controllers."
-        },
-        "dailyCostPerConsole": {
-          "type": "number",
-          "description": "Daily fixed overhead cost per console in Toman for net profit calculation."
-        },
-        "posMode": {
+        "shopName": {
           "type": "string",
-          "enum": ["manual", "local-bridge", "web-serial"],
-          "maxLength": 32
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Display name of the shop."
         },
-        "posEndpoint": {
+        "ownerName": {
           "type": "string",
-          "description": "Local PC-POS bridge HTTP/WebSocket endpoint.",
-          "maxLength": 200
+          "minLength": 0,
+          "maxLength": 100,
+          "description": "Name of the shopkeeper."
         },
-        "soundEnabled": {
-          "type": "boolean",
-          "description": "Whether end-of-time alarm chime is enabled."
-        },
-        "voiceAlertsEnabled": {
-          "type": "boolean",
-          "description": "Whether Persian Web Speech voice announcements are enabled."
-        },
-        "themeColor": {
+        "shopPhone": {
           "type": "string",
-          "description": "Hex accent color chosen by the shop owner.",
-          "maxLength": 16
+          "minLength": 0,
+          "maxLength": 20,
+          "pattern": "^[0-9+\\-\\s]*$",
+          "description": "Optional shop contact phone number."
         },
-        "surfaceTheme": {
+        "currency": {
           "type": "string",
-          "enum": ["slate", "obsidian", "graphite", "emerald-dark", "crimson-dark"],
-          "maxLength": 24
+          "enum": ["تومان", "ریال"],
+          "description": "Preferred monetary unit."
         },
-        "backgroundId": {
+        "reminderSettings": {
+          "$ref": "#/entities/ReminderSettings",
+          "description": "Optional automated due-date reminder preferences."
+        },
+        "createdAt": {
           "type": "string",
-          "enum": [
-            "solid-color",
-            "custom-image",
-            "arena-live",
-            "neon-fifa-pitch",
-            "gaming-lounge-vip",
-            "trophy-cup-stage",
-            "controller-closeup",
-            "night-arena-crowd",
-            "dark-industrial-lounge",
-            "ucl-stadium",
-            "ps5-lounge",
-            "fifa-pitch",
-            "esports-stage",
-            "lounge-dark",
-            "console-duo"
-          ],
-          "maxLength": 32
-        },
-        "bgColor": {
-          "type": "string",
-          "description": "Custom hex background color selected manually by the shop owner.",
-          "maxLength": 16
-        },
-        "brandColor": {
-          "type": "string",
-          "description": "Custom color for the mrfifa header title.",
-          "maxLength": 16
-        },
-        "brandFont": {
-          "type": "string",
-          "enum": ["orbitron", "bebas", "black-ops", "audiowide", "cinzel"],
-          "maxLength": 24
-        },
-        "brandSize": {
-          "type": "string",
-          "enum": ["sm", "md", "lg", "xl"],
-          "maxLength": 8
-        },
-        "uiFontFa": {
-          "type": "string",
-          "enum": [
-            "rubik",
-            "vazirmatn",
-            "readex",
-            "baloo",
-            "lalezar",
-            "el-messiri",
-            "cairo",
-            "ibm-plex-ar",
-            "markazi",
-            "noto-kufi"
-          ],
-          "maxLength": 24
-        },
-        "uiFontEn": {
-          "type": "string",
-          "enum": [
-            "oxanium",
-            "exo2",
-            "chakra",
-            "orbitron",
-            "teko",
-            "russo",
-            "rajdhani",
-            "saira",
-            "jetbrains",
-            "space-mono"
-          ],
-          "maxLength": 24
-        },
-        "overtimeRatePerHour": {
-          "type": "number",
-          "description": "Hourly rate in Toman for overtime after scheduled end time (0 uses standard rate)."
-        },
-        "extraRoundPrice": {
-          "type": "number",
-          "description": "Fixed fee in Toman per extra overtime round/match (دست وقت اضافه)."
-        },
-        "coPlayerRatePerHour": {
-          "type": "number",
-          "description": "Hourly rate in Toman for an independent second/co-player (0 falls back to incremental rate)."
-        },
-        "roundingStep": {
-          "type": "number",
-          "description": "Step in Toman (1000, 5000, or 10000) used when rounding console amounts up or down."
-        },
-        "coOwnerEmail": {
-          "type": "string",
-          "description": "Optional verified Google email allowed to sync with this shop workspace from a second device.",
-          "maxLength": 120
-        },
-        "tamperAlertsEnabled": {
-          "type": "boolean",
-          "description": "Whether real-time cross-device change/tamper alerts are enabled."
-        },
-        "colorMode": {
-          "type": "string",
-          "enum": ["dark", "light"],
-          "maxLength": 16,
-          "description": "UI color theme mode (dark or light)."
-        },
-        "statsPinHash": {
-          "type": "string",
-          "maxLength": 128,
-          "description": "Optional SHA-256 hash of the 4-6 digit PIN protecting daily revenue stats."
-        },
-        "loyaltyHoursTarget": {
-          "type": "number",
-          "description": "Played hours required for a regular customer to earn 1 free gaming hour (default 10)."
-        },
-        "stationColors": {
-          "type": "object",
-          "description": "Custom accent hex colors for stations 1 through 4."
-        },
-        "stationTitleSize": {
-          "type": "string",
-          "enum": ["sm", "md", "lg", "xl"],
-          "maxLength": 8,
-          "description": "Font size preset for the centered console title on each card."
-        },
-        "bankCards": {
-          "type": "array",
-          "description": "Up to 10 configured bank cards for card-to-card payments and per-card revenue breakdown."
-        },
-        "debtorSyncEnabled": {
-          "type": "boolean",
-          "description": "Whether automatic webhook sync with the external debtor software is enabled."
-        },
-        "debtorWebhookUrl": {
-          "type": "string",
-          "maxLength": 300,
-          "description": "HTTPS or local network webhook URL for debtor sync."
+          "format": "date-time",
+          "description": "Server creation timestamp."
         },
         "updatedAt": {
           "type": "string",
           "format": "date-time",
-          "description": "Server timestamp of last settings update."
+          "description": "Server last update timestamp."
         }
       },
-      "required": [
-        "ownerId",
-        "rate2Controllers",
-        "rate3Controllers",
-        "rate4Controllers",
-        "dailyCostPerConsole",
-        "posMode",
-        "posEndpoint",
-        "soundEnabled",
-        "themeColor",
-        "surfaceTheme",
-        "backgroundId",
-        "brandColor",
-        "brandFont",
-        "brandSize",
-        "uiFontFa",
-        "uiFontEn",
-        "overtimeRatePerHour",
-        "roundingStep",
-        "coOwnerEmail",
-        "tamperAlertsEnabled",
-        "colorMode",
-        "updatedAt"
-      ]
+      "required": ["ownerId", "shopName", "ownerName", "shopPhone", "currency", "createdAt", "updatedAt"]
     },
-    "ActiveStation": {
-      "title": "ActiveStation",
-      "description": "Live state of one of the 4 gaming consoles (1 to 4).",
+    "ReminderSettings": {
+      "title": "ReminderSettings",
+      "description": "Owner-configured due-date SMS reminder queue rules stored inside ShopSettings.",
       "type": "object",
       "properties": {
-        "ownerId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "stationNumber": {
-          "type": "number",
-          "description": "Console index from 1 to 4."
-        },
-        "status": {
-          "type": "string",
-          "enum": ["idle", "running", "alarm"],
-          "maxLength": 16
-        },
-        "mode": {
-          "type": "string",
-          "enum": ["timed", "open"],
-          "maxLength": 16
-        },
-        "controllers": {
-          "type": "number",
-          "description": "Controller count: 1, 2, 3, or 4."
-        },
-        "startTimeMs": {
-          "type": "number",
-          "description": "Epoch milliseconds when the session started."
-        },
-        "targetEndTimeMs": {
-          "type": "number",
-          "description": "Epoch milliseconds when timed session ends, or 0 for open time."
-        },
-        "durationMinutes": {
-          "type": "number",
-          "description": "Planned duration in minutes, or 0 for open time."
-        },
-        "isPaused": {
+        "enabled": {
           "type": "boolean",
-          "description": "Whether the active session timer is currently paused."
+          "description": "Whether automated overdue reminder queue detection is enabled."
         },
-        "pausedAtMs": {
+        "daysAfterDue": {
+          "type": "integer",
+          "description": "Days after due date before reminding (0-180)."
+        },
+        "repeatEveryDays": {
+          "type": "integer",
+          "description": "Minimum cooldown days between reminders (1-90)."
+        },
+        "minBalance": {
           "type": "number",
-          "description": "Epoch milliseconds when paused, or 0."
+          "description": "Minimum remaining balance threshold."
         },
-        "accumulatedPausedMs": {
-          "type": "number",
-          "description": "Total accumulated pause duration in milliseconds."
-        },
-        "alarmSound": {
+        "tone": {
           "type": "string",
-          "enum": [
-            "whistle",
-            "stadium",
-            "champions",
-            "bell",
-            "arcade",
-            "gong",
-            "siren",
-            "goal",
-            "chime",
-            "sonar"
-          ],
-          "maxLength": 24
+          "enum": ["friendly", "due", "formal"],
+          "description": "Default reminder message tone."
         },
-        "customerName": {
+        "customTemplate": {
           "type": "string",
-          "maxLength": 80
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "Optional custom Persian SMS reminder template."
         },
-        "roundingMode": {
+        "cardNumber": {
           "type": "string",
-          "enum": ["none", "up", "down"],
-          "maxLength": 8
+          "minLength": 0,
+          "maxLength": 30,
+          "pattern": "^[0-9\\-\\s]*$",
+          "description": "Optional default shop bank card number formatted for SMS reminders."
         },
-        "manualAdjustment": {
-          "type": "number",
-          "description": "Signed manual rounding or adjustment amount in Toman applied to the station bill."
-        },
-        "buffetAmount": {
-          "type": "number",
-          "description": "Attached buffet order total in Toman to include in the station's checkout bill."
-        },
-        "buffetSummary": {
+        "defaultCardId": {
           "type": "string",
-          "maxLength": 200
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^$|^[a-zA-Z0-9_\\-]+$",
+          "description": "Optional ID of the selected default card inside bankCards."
         },
-        "extraRounds": {
-          "type": "number",
-          "description": "Count of extra overtime rounds/matches added to this station's bill."
-        },
-        "coPlayer": {
-          "type": "object",
-          "description": "Independent timer and status for the second/co-player on this station.",
-          "properties": {
-            "status": { "type": "string", "enum": ["idle", "running", "alarm"], "maxLength": 16 },
-            "mode": { "type": "string", "enum": ["timed", "open"], "maxLength": 16 },
-            "startTimeMs": { "type": "number" },
-            "targetEndTimeMs": { "type": "number" },
-            "durationMinutes": { "type": "number" },
-            "isPaused": { "type": "boolean" },
-            "pausedAtMs": { "type": "number" },
-            "accumulatedPausedMs": { "type": "number" },
-            "customerName": { "type": "string", "maxLength": 80 }
-          }
-        },
-        "prepaidAmount": {
-          "type": "number",
-          "description": "Total prepayment recorded before starting the session (already counted in transactions)."
-        },
-        "prepaidMethod": {
-          "type": "string",
-          "enum": ["none", "cash", "pos", "card_to_card", "mixed_cash_pos", "mixed_cash_card"],
-          "maxLength": 24
-        },
-        "prepaidCashAmount": {
-          "type": "number"
-        },
-        "prepaidCardId": {
-          "type": "string",
-          "maxLength": 64
-        },
-        "prepaidRef": {
-          "type": "string",
-          "maxLength": 60
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
+        "bankCards": {
+          "type": "array",
+          "maxItems": 10,
+          "description": "Optional list of up to 10 shop bank cards ({ id, label, number }) for SMS reminders."
         }
       },
-      "required": [
-        "ownerId",
-        "stationNumber",
-        "status",
-        "mode",
-        "controllers",
-        "startTimeMs",
-        "targetEndTimeMs",
-        "durationMinutes",
-        "isPaused",
-        "pausedAtMs",
-        "accumulatedPausedMs",
-        "alarmSound",
-        "customerName",
-        "roundingMode",
-        "updatedAt"
-      ]
+      "required": ["enabled", "daysAfterDue", "repeatEveryDays", "minBalance", "tone", "customTemplate"]
     },
-    "TransactionRecord": {
-      "title": "TransactionRecord",
-      "description": "Completed checkout record (cash or POS card) for a gaming session or debt settlement.",
+    "Customer": {
+      "title": "Customer",
+      "description": "Shop credit customer / debtor record strictly isolated to its owner.",
       "type": "object",
       "properties": {
         "ownerId": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the shop owner."
         },
-        "stationNumber": {
-          "type": "number",
-          "description": "Console 1..4, or 0 for standalone debt settlement."
-        },
-        "type": {
-          "type": "string",
-          "enum": ["session", "debt_payment", "buffet", "coffee"],
-          "maxLength": 24
-        },
-        "controllers": {
-          "type": "number"
-        },
-        "mode": {
-          "type": "string",
-          "enum": ["timed", "open", "debt", "buffet", "coffee"],
-          "maxLength": 16
-        },
-        "startTimeMs": {
-          "type": "number"
-        },
-        "endTimeMs": {
-          "type": "number"
-        },
-        "durationSeconds": {
-          "type": "number"
-        },
-        "amount": {
-          "type": "number"
-        },
-        "paymentMethod": {
-          "type": "string",
-          "enum": ["cash", "pos", "card_to_card"],
-          "maxLength": 16
-        },
-        "posRef": {
-          "type": "string",
-          "maxLength": 60
-        },
-        "jalaliDate": {
-          "type": "string",
-          "maxLength": 16,
-          "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$"
-        },
-        "jalaliMonth": {
-          "type": "string",
-          "maxLength": 10,
-          "pattern": "^[0-9]{4}/[0-9]{2}$"
-        },
-        "jalaliTime": {
-          "type": "string",
-          "maxLength": 12,
-          "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$"
-        },
-        "note": {
-          "type": "string",
-          "maxLength": 120
-        },
-        "cardId": {
-          "type": "string",
-          "maxLength": 64
-        },
-        "cardLabel": {
-          "type": "string",
-          "maxLength": 60
-        },
-        "adjustmentAmount": {
-          "type": "number"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
-      },
-      "required": [
-        "ownerId",
-        "stationNumber",
-        "type",
-        "controllers",
-        "mode",
-        "startTimeMs",
-        "endTimeMs",
-        "durationSeconds",
-        "amount",
-        "paymentMethod",
-        "posRef",
-        "jalaliDate",
-        "jalaliMonth",
-        "jalaliTime",
-        "note",
-        "createdAt"
-      ]
-    },
-    "DebtorRecord": {
-      "title": "DebtorRecord",
-      "description": "Shop debtor entry containing name, phone number, debt amount, and Shamsi date/time.",
-      "type": "object",
-      "properties": {
-        "ownerId": {
+        "name": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "firstName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 60
-        },
-        "lastName": {
-          "type": "string",
-          "maxLength": 60
+          "maxLength": 100,
+          "description": "Full name of the customer."
         },
         "phone": {
           "type": "string",
-          "maxLength": 20
+          "minLength": 0,
+          "maxLength": 20,
+          "pattern": "^[0-9+\\-\\s]*$",
+          "description": "Customer mobile or landline number (private PII)."
         },
-        "amount": {
-          "type": "number"
+        "address": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200,
+          "description": "Optional customer address or location note (private PII)."
         },
-        "originalAmount": {
-          "type": "number"
+        "notes": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400,
+          "description": "Optional internal shopkeeper notes."
         },
-        "stationNumber": {
-          "type": "number"
-        },
-        "durationSeconds": {
+        "balance": {
           "type": "number",
-          "description": "Play duration in seconds recorded with the debt."
+          "description": "Net balance: positive means customer owes shop, negative means shop owes customer."
         },
-        "jalaliDate": {
-          "type": "string",
-          "maxLength": 16,
-          "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$"
+        "totalDebt": {
+          "type": "number",
+          "description": "Effective cumulative debt issued (>= 0)."
         },
-        "jalaliTime": {
-          "type": "string",
-          "maxLength": 12,
-          "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$"
+        "totalPaid": {
+          "type": "number",
+          "description": "Effective cumulative payments received (>= 0)."
         },
-        "status": {
-          "type": "string",
-          "enum": ["unpaid", "partial", "paid"],
-          "maxLength": 16
+        "transactionCount": {
+          "type": "integer",
+          "description": "Total number of ledger transactions recorded for this customer (>= 0)."
         },
-        "note": {
+        "dueDate": {
           "type": "string",
-          "maxLength": 150
+          "minLength": 0,
+          "maxLength": 10,
+          "pattern": "^$|^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "Optional ISO reminder date (YYYY-MM-DD)."
         },
-        "settledMethod": {
+        "lastTransactionType": {
           "type": "string",
-          "enum": ["none", "cash", "pos", "card_to_card"],
-          "maxLength": 16
+          "enum": ["none", "debt", "payment"],
+          "description": "Type of the most recent active transaction for dashboard preview."
         },
-        "settledCardId": {
-          "type": "string",
-          "maxLength": 64
+        "lastTransactionAmount": {
+          "type": "number",
+          "description": "Amount of the most recent active transaction (>= 0)."
         },
-        "settledRef": {
+        "lastTransactionNote": {
           "type": "string",
-          "maxLength": 60
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Short summary of the most recent active transaction."
+        },
+        "lastTransactionDate": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 10,
+          "pattern": "^$|^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "ISO date of the most recent active transaction."
+        },
+        "lastTransactionMethod": {
+          "type": "string",
+          "enum": ["none", "cash", "card_to_card", "pos"],
+          "description": "Payment method of the most recent active transaction."
+        },
+        "lastRemindedDate": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 10,
+          "pattern": "^$|^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "Optional ISO date (YYYY-MM-DD) when the customer was last sent a reminder."
         },
         "createdAt": {
           "type": "string",
-          "format": "date-time"
+          "format": "date-time",
+          "description": "Server creation timestamp."
         },
         "updatedAt": {
           "type": "string",
-          "format": "date-time"
+          "format": "date-time",
+          "description": "Server last update timestamp."
         }
       },
       "required": [
         "ownerId",
-        "firstName",
-        "lastName",
+        "name",
         "phone",
-        "amount",
-        "originalAmount",
-        "stationNumber",
-        "jalaliDate",
-        "jalaliTime",
-        "status",
-        "note",
+        "address",
+        "notes",
+        "balance",
+        "totalDebt",
+        "totalPaid",
+        "transactionCount",
+        "dueDate",
+        "lastTransactionType",
+        "lastTransactionAmount",
+        "lastTransactionNote",
+        "lastTransactionDate",
         "createdAt",
         "updatedAt"
       ]
     },
-    "ActivityAlert": {
-      "title": "ActivityAlert",
-      "description": "Real-time tamper and modification alert logged whenever a console timer, controller count, session, or shop setting is changed.",
+    "Transaction": {
+      "title": "Transaction",
+      "description": "Immutable debt (credit purchase), payment, reversal, or adjustment entry under a customer ledger.",
       "type": "object",
       "properties": {
         "ownerId": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the shop owner."
         },
-        "deviceId": {
+        "customerId": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 64
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent customer document ID."
         },
-        "deviceLabel": {
+        "type": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 60
+          "enum": ["debt", "payment"],
+          "description": "Entry polarity: debt (نسیه/بدهی) or payment (دریافت/پرداخت)."
         },
-        "stationNumber": {
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["none", "cash", "card_to_card", "pos"],
+          "description": "Settlement method for payments."
+        },
+        "entryKind": {
+          "type": "string",
+          "enum": ["normal", "opening", "reversal", "adjustment"],
+          "description": "Immutable ledger entry kind."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "reversed"],
+          "description": "Terminal lock status once reversed via non-destructive counter-entry."
+        },
+        "relatedTransactionId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^$|^[a-zA-Z0-9_\\-]+$",
+          "description": "Original transaction ID referenced by a reversal or adjustment."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "Audit reason recorded for reversals or adjustments."
+        },
+        "amount": {
           "type": "number",
-          "description": "Modified console (1..4), or 0 for global settings/finance/debtors."
+          "description": "Positive monetary amount (> 0 and <= 1000000000000)."
         },
-        "category": {
+        "description": {
           "type": "string",
-          "enum": ["time", "controllers", "session", "rounding", "settings", "debtor", "transaction", "buffet", "coffee", "waitlist", "customer", "expense", "shift", "tournament", "credit"],
-          "maxLength": 24
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "Optional note describing purchased items or payment details."
         },
-        "actionTitle": {
+        "date": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 80
-        },
-        "details": {
-          "type": "string",
-          "maxLength": 180
-        },
-        "jalaliDate": {
-          "type": "string",
-          "maxLength": 16,
-          "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$"
-        },
-        "jalaliTime": {
-          "type": "string",
-          "maxLength": 12,
-          "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$"
-        },
-        "createdAtMs": {
-          "type": "number"
+          "minLength": 10,
+          "maxLength": 10,
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
+          "description": "Transaction date in ISO format (YYYY-MM-DD)."
         },
         "createdAt": {
           "type": "string",
-          "format": "date-time"
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last update timestamp."
+        }
+      },
+      "required": ["ownerId", "customerId", "type", "amount", "description", "date", "createdAt", "updatedAt"]
+    },
+    "Allocation": {
+      "title": "Allocation",
+      "description": "Append-only allocation mapping a payment transaction amount to a specific debt transaction.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the shop owner."
+        },
+        "customerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent customer document ID."
+        },
+        "paymentTransactionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID of the payment transaction."
+        },
+        "debtTransactionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "ID of the debt transaction being settled."
+        },
+        "amount": {
+          "type": "number",
+          "description": "Allocated positive amount (> 0 and <= 1000000000000)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["ownerId", "customerId", "paymentTransactionId", "debtTransactionId", "amount", "createdAt"]
+    },
+    "Revision": {
+      "title": "Revision",
+      "description": "Append-only audit trail entry recording reversals and adjustments of ledger transactions.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the shop owner."
+        },
+        "customerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent customer document ID."
+        },
+        "originalTransactionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Original transaction being reversed or adjusted."
+        },
+        "reversalTransactionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Counter-entry transaction created to negate the original entry."
+        },
+        "replacementTransactionId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^$|^[a-zA-Z0-9_\\-]+$",
+          "description": "New replacement transaction ID when action is adjustment."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["reversal", "adjustment"],
+          "description": "Type of correction performed."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Mandatory reason explaining why the correction occurred."
+        },
+        "previousType": {
+          "type": "string",
+          "enum": ["debt", "payment"],
+          "description": "Original transaction type."
+        },
+        "previousAmount": {
+          "type": "number",
+          "description": "Original transaction amount."
+        },
+        "newType": {
+          "type": "string",
+          "enum": ["none", "debt", "payment"],
+          "description": "Replacement transaction type (none for pure reversal)."
+        },
+        "newAmount": {
+          "type": "number",
+          "description": "Replacement transaction amount (0 for pure reversal)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
         }
       },
       "required": [
         "ownerId",
-        "deviceId",
-        "deviceLabel",
-        "stationNumber",
-        "category",
-        "actionTitle",
-        "details",
-        "jalaliDate",
-        "jalaliTime",
-        "createdAtMs",
+        "customerId",
+        "originalTransactionId",
+        "reversalTransactionId",
+        "action",
+        "reason",
+        "previousType",
+        "previousAmount",
+        "newType",
+        "newAmount",
         "createdAt"
       ]
     },
-    "CoffeeOrder": {
-      "title": "CoffeeOrder",
-      "description": "Separate coffee bar order queued for preparation and optional coffee machine integration.",
+    "SharedDebtor": {
+      "title": "SharedDebtor",
+      "description": "Shared two-way real-time debtor document synchronized between Debtbook and MRFIFA GAME.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique shared debtor identifier matching the Firestore document ID."
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the shared shop owner account."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100,
+          "description": "Customer full name."
+        },
+        "phone": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 20,
+          "pattern": "^[0-9+\\-\\s]*$",
+          "description": "Customer phone number."
+        },
+        "amount": {
+          "type": "number",
+          "description": "Remaining debt amount (>= 0 and <= 1000000000000)."
+        },
+        "device": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60,
+          "description": "Table or gaming console/device identifier from MRFIFA."
+        },
+        "createdAt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Jalali date and time string when the shared debtor entry was created."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["unpaid", "paid"],
+          "description": "Current settlement status."
+        },
+        "note": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400,
+          "description": "Optional note or latest activity explanation."
+        },
+        "lastUpdatedBy": {
+          "type": "string",
+          "enum": ["debtbook", "mrfifa"],
+          "description": "Source program of the latest update to prevent infinite sync loops."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the last update."
+        }
+      },
+      "required": ["id", "ownerId", "name", "phone", "amount", "device", "createdAt", "status", "note", "lastUpdatedBy", "updatedAt"]
+    },
+    "SharedAiEvent": {
+      "title": "SharedAiEvent",
+      "description": "Append-only shared AI event bus connecting Debtbook and MRFIFA GAME assistants.",
       "type": "object",
       "properties": {
         "ownerId": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the shared shop owner account."
         },
-        "stationNumber": {
-          "type": "number",
-          "description": "Console 1..4, or 0 for walk-in counter order."
-        },
-        "customerName": {
-          "type": "string",
-          "maxLength": 80
-        },
-        "itemsSummary": {
+        "type": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 200
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "AI event type such as add_debt, add_payment, settle_debt, summarize_debtors, or status_change."
         },
-        "totalAmount": {
-          "type": "number"
+        "payload": {
+          "type": "object",
+          "description": "Structured event payload map (<= 20 keys)."
         },
-        "status": {
+        "sourceProgram": {
           "type": "string",
-          "enum": ["queued", "preparing", "ready", "delivered"],
-          "maxLength": 16
-        },
-        "paymentStatus": {
-          "type": "string",
-          "enum": ["paid_cash", "paid_pos", "paid_card_to_card", "added_to_station", "unpaid"],
-          "maxLength": 24
-        },
-        "jalaliDate": {
-          "type": "string",
-          "maxLength": 16,
-          "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$"
-        },
-        "jalaliTime": {
-          "type": "string",
-          "maxLength": 12,
-          "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$"
-        },
-        "note": {
-          "type": "string",
-          "maxLength": 150
-        },
-        "createdAtMs": {
-          "type": "number"
+          "enum": ["debtbook", "mrfifa"],
+          "description": "Program that emitted this AI event."
         },
         "createdAt": {
           "type": "string",
-          "format": "date-time"
+          "format": "date-time",
+          "description": "Server timestamp when the event was recorded."
+        }
+      },
+      "required": ["ownerId", "type", "payload", "sourceProgram", "createdAt"]
+    },
+    "SharedAiContext": {
+      "title": "SharedAiContext",
+      "description": "Shared live summary document read by both Debtbook and MRFIFA GAME AI assistants.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the shared shop owner account."
+        },
+        "totalDebt": {
+          "type": "number",
+          "description": "Total active unpaid debt across all debtors."
+        },
+        "activeDebtors": {
+          "type": "integer",
+          "description": "Count of active unpaid debtors."
+        },
+        "totalCustomers": {
+          "type": "integer",
+          "description": "Total number of customers."
+        },
+        "paidCustomers": {
+          "type": "integer",
+          "description": "Count of settled/paid customers."
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["تومان", "ریال"],
+          "description": "Currency unit used for totals."
+        },
+        "summaryText": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 600,
+          "description": "Concise Persian summary generated for shared AI display."
+        },
+        "topDebtors": {
+          "type": "array",
+          "description": "Up to 5 highest active debtors."
+        },
+        "mrfifaSummary": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 600,
+          "description": "Optional summary text written by MRFIFA GAME."
+        },
+        "lastUpdatedBy": {
+          "type": "string",
+          "enum": ["debtbook", "mrfifa"],
+          "description": "Program that last updated this summary."
         },
         "updatedAt": {
           "type": "string",
-          "format": "date-time"
+          "format": "date-time",
+          "description": "Server timestamp of the last summary update."
         }
       },
-      "required": [
-        "ownerId",
-        "stationNumber",
-        "customerName",
-        "itemsSummary",
-        "totalAmount",
-        "status",
-        "paymentStatus",
-        "jalaliDate",
-        "jalaliTime",
-        "note",
-        "createdAtMs",
-        "createdAt",
-        "updatedAt"
-      ]
-    },
-    "WaitlistEntry": {
-      "title": "WaitlistEntry",
-      "description": "Short-term waiting queue entry when all 4 gaming consoles are occupied.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "customerName": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "phone": { "type": "string", "maxLength": 20 },
-        "controllers": { "type": "number" },
-        "preferredMinutes": { "type": "number" },
-        "note": { "type": "string", "maxLength": 150 },
-        "jalaliDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$" },
-        "jalaliTime": { "type": "string", "maxLength": 12, "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$" },
-        "createdAtMs": { "type": "number" },
-        "createdAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "customerName", "phone", "controllers", "preferredMinutes", "note", "jalaliDate", "jalaliTime", "createdAtMs", "createdAt"]
-    },
-    "CustomerRecord": {
-      "title": "CustomerRecord",
-      "description": "Regular customer profile and loyalty hours tracker scoped strictly to the shop workspace.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "phone": { "type": "string", "maxLength": 20 },
-        "parentPhone": { "type": "string", "maxLength": 20, "description": "Optional parent or guardian contact number for deposit confirmations." },
-        "accountBalance": { "type": "number", "description": "Signed account balance in Toman: negative = debt (بدهکار), 0 = settled, positive = credit (طلبکار)." },
-        "visitsCount": { "type": "number" },
-        "totalPlayedMinutes": { "type": "number" },
-        "loyaltyMinutes": { "type": "number" },
-        "totalSpent": { "type": "number" },
-        "freeHoursRedeemed": { "type": "number" },
-        "defaultDiscountPercent": { "type": "number" },
-        "note": { "type": "string", "maxLength": 150 },
-        "lastVisitJalali": { "type": "string", "maxLength": 16 },
-        "createdAtMs": { "type": "number" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "name", "phone", "visitsCount", "totalPlayedMinutes", "loyaltyMinutes", "totalSpent", "freeHoursRedeemed", "defaultDiscountPercent", "note", "lastVisitJalali", "createdAtMs", "createdAt", "updatedAt"]
-    },
-    "ExpenseRecord": {
-      "title": "ExpenseRecord",
-      "description": "Shop operating expense entry used to reconcile cash drawer and real daily net profit.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "title": { "type": "string", "minLength": 1, "maxLength": 100 },
-        "category": { "type": "string", "enum": ["buffet_stock", "maintenance", "utilities", "rent", "salary", "other"], "maxLength": 24 },
-        "amount": { "type": "number" },
-        "paymentMethod": { "type": "string", "enum": ["cash", "pos", "card_to_card"], "maxLength": 16 },
-        "jalaliDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$" },
-        "jalaliMonth": { "type": "string", "maxLength": 10, "pattern": "^[0-9]{4}/[0-9]{2}$" },
-        "jalaliTime": { "type": "string", "maxLength": 12, "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$" },
-        "note": { "type": "string", "maxLength": 150 },
-        "createdAtMs": { "type": "number" },
-        "createdAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "title", "category", "amount", "paymentMethod", "jalaliDate", "jalaliMonth", "jalaliTime", "note", "createdAtMs", "createdAt"]
-    },
-    "ShiftClosingRecord": {
-      "title": "ShiftClosingRecord",
-      "description": "Immutable end-of-shift cashbox reconciliation snapshot.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "operatorName": { "type": "string", "minLength": 1, "maxLength": 60 },
-        "shiftLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
-        "openingCash": { "type": "number" },
-        "cashIncome": { "type": "number" },
-        "posIncome": { "type": "number" },
-        "cardToCardIncome": { "type": "number" },
-        "totalIncome": { "type": "number" },
-        "cashExpenses": { "type": "number" },
-        "totalExpenses": { "type": "number" },
-        "expectedCashInDrawer": { "type": "number" },
-        "countedCash": { "type": "number" },
-        "cashDifference": { "type": "number" },
-        "netProfit": { "type": "number" },
-        "transactionsCount": { "type": "number" },
-        "note": { "type": "string", "maxLength": 180 },
-        "jalaliDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$" },
-        "jalaliTime": { "type": "string", "maxLength": 12, "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$" },
-        "createdAtMs": { "type": "number" },
-        "createdAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "operatorName", "shiftLabel", "openingCash", "cashIncome", "posIncome", "cardToCardIncome", "totalIncome", "cashExpenses", "totalExpenses", "expectedCashInDrawer", "countedCash", "cashDifference", "netProfit", "transactionsCount", "note", "jalaliDate", "jalaliTime", "createdAtMs", "createdAt"]
-    },
-    "TournamentRecord": {
-      "title": "TournamentRecord",
-      "description": "Bounded 4- or 8-player knockout FIFA tournament bracket.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "size": { "type": "number" },
-        "entryFee": { "type": "number" },
-        "prizeNote": { "type": "string", "maxLength": 120 },
-        "status": { "type": "string", "enum": ["active", "finished"], "maxLength": 16 },
-        "champion": { "type": "string", "maxLength": 80 },
-        "players": { "type": "array", "description": "Exactly 4 or 8 player display names." },
-        "matches": { "type": "array", "description": "Exactly 3 (size 4) or 7 (size 8) knockout match maps." },
-        "jalaliDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$" },
-        "createdAtMs": { "type": "number" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "title", "size", "entryFee", "prizeNote", "status", "champion", "players", "matches", "jalaliDate", "createdAtMs", "createdAt", "updatedAt"]
-    },
-    "CreditLedgerEntry": {
-      "title": "CreditLedgerEntry",
-      "description": "Immutable ledger entry recording customer charges (unpaid play/debt), manual credits, and confirmed parent/guardian deposits.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "customerName": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "type": { "type": "string", "enum": ["charge", "credit", "parent_deposit"], "maxLength": 20 },
-        "amount": { "type": "number" },
-        "balanceAfter": { "type": "number" },
-        "paymentMethod": { "type": "string", "enum": ["cash", "pos", "card_to_card", "none"], "maxLength": 16 },
-        "callerPhone": { "type": "string", "maxLength": 20 },
-        "note": { "type": "string", "maxLength": 180 },
-        "status": { "type": "string", "enum": ["confirmed"], "maxLength": 16 },
-        "stationNumber": { "type": "number", "description": "Console 1..4 if charged from checkout, or 0 for manual entry." },
-        "jalaliDate": { "type": "string", "maxLength": 16, "pattern": "^[0-9]{4}/[0-9]{2}/[0-9]{2}$" },
-        "jalaliTime": { "type": "string", "maxLength": 12, "pattern": "^[0-9]{2}:[0-9]{2}:[0-9]{2}$" },
-        "createdAtMs": { "type": "number" },
-        "createdAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "customerId", "customerName", "type", "amount", "balanceAfter", "paymentMethod", "callerPhone", "note", "status", "stationNumber", "jalaliDate", "jalaliTime", "createdAtMs", "createdAt"]
-    },
-    "BuffetPriceOverride": {
-      "title": "BuffetPriceOverride",
-      "description": "Custom price override for a single buffet or coffee bar menu item, synced across all devices in the workspace.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "price": { "type": "number", "description": "Custom item price in Toman (0..500000000)." },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "price", "updatedAt"]
-    },
-    "DailyRevenueOverride": {
-      "title": "DailyRevenueOverride",
-      "description": "Manual per-device daily revenue and profit overrides keyed by Jalali date (YYYY-MM-DD).",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "jalaliDate": { "type": "string", "maxLength": 20 },
-        "dataJson": { "type": "string", "maxLength": 16000 },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "jalaliDate", "dataJson", "updatedAt"]
-    },
-    "SharedDebtor": {
-      "title": "SharedDebtor",
-      "description": "Shared debtor record synchronized between MRFIFA GAME and the standalone debtor ledger app, scoped by ownerId.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string" },
-        "firstName": { "type": "string", "maxLength": 60 },
-        "lastName": { "type": "string", "maxLength": 60 },
-        "phone": { "type": "string", "maxLength": 20 },
-        "amount": { "type": "number", "minimum": 0 },
-        "originalAmount": { "type": "number", "minimum": 0 },
-        "stationNumber": { "type": "number", "enum": [0, 1, 2, 3, 4] },
-        "durationSeconds": { "type": "number", "minimum": 0 },
-        "jalaliDate": { "type": "string", "maxLength": 16 },
-        "jalaliTime": { "type": "string", "maxLength": 12 },
-        "dueDate": { "type": "string", "maxLength": 16 },
-        "status": { "type": "string", "enum": ["unpaid", "partial", "paid"] },
-        "note": { "type": "string", "maxLength": 150 },
-        "settledMethod": { "type": "string", "enum": ["none", "cash", "pos", "card_to_card"] },
-        "settledCardId": { "type": "string", "maxLength": 64 },
-        "settledRef": { "type": "string", "maxLength": 60 },
-        "sourceProgram": { "type": "string", "enum": ["mrfifa", "debtor_ledger"] },
-        "lastUpdatedBy": { "type": "string", "maxLength": 64 },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": [
-        "ownerId", "firstName", "lastName", "phone", "amount", "originalAmount",
-        "stationNumber", "jalaliDate", "jalaliTime", "status", "note",
-        "sourceProgram", "createdAt", "updatedAt"
-      ]
-    },
-    "SharedAiEvent": {
-      "title": "SharedAiEvent",
-      "description": "Cross-app AI and debtor synchronization event exchanged between MRFIFA GAME and the standalone debtor ledger app.",
-      "type": "object",
-      "properties": {
-        "ownerId": { "type": "string" },
-        "type": { "type": "string", "maxLength": 60 },
-        "payload": { "type": "string", "maxLength": 4000 },
-        "sourceProgram": { "type": "string", "enum": ["mrfifa", "debtor_ledger"] },
-        "lastUpdatedBy": { "type": "string", "maxLength": 64 },
-        "createdAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["ownerId", "type", "payload", "sourceProgram", "createdAt"]
+      "required": ["ownerId", "totalDebt", "activeDebtors", "totalCustomers", "paidCustomers", "currency", "summaryText", "topDebtors", "lastUpdatedBy", "updatedAt"]
     }
   },
   "firestore": {
-    "/workspaces/{userId}/config/{configId}": {
-      "schema": {
-        "$ref": "#/entities/ShopSettings"
-      },
-      "description": "Shop pricing, color theme, and POS terminal settings scoped strictly to the authenticated owner."
+    "/shopSettings/{userId}": {
+      "schema": { "$ref": "#/entities/ShopSettings" },
+      "description": "Private shop configuration document keyed by the owner Firebase Auth UID."
     },
-    "/workspaces/{userId}/stations/{stationId}": {
-      "schema": {
-        "$ref": "#/entities/ActiveStation"
-      },
-      "description": "Live operational state for consoles 1 through 4."
+    "/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Shop credit customer records isolated per ownerId."
     },
-    "/workspaces/{userId}/transactions/{txId}": {
-      "schema": {
-        "$ref": "#/entities/TransactionRecord"
-      },
-      "description": "Immutable checkout ledger for daily and monthly financial reports."
+    "/customers/{customerId}/transactions/{transactionId}": {
+      "schema": { "$ref": "#/entities/Transaction" },
+      "description": "Immutable ledger transactions scoped under each customer."
     },
-    "/workspaces/{userId}/debtors/{debtorId}": {
-      "schema": {
-        "$ref": "#/entities/DebtorRecord"
-      },
-      "description": "PII-isolated debtor ledger scoped strictly to the shop owner."
+    "/customers/{customerId}/allocations/{allocationId}": {
+      "schema": { "$ref": "#/entities/Allocation" },
+      "description": "Append-only payment-to-debt allocations scoped under each customer."
     },
-    "/workspaces/{userId}/alerts/{alertId}": {
-      "schema": {
-        "$ref": "#/entities/ActivityAlert"
-      },
-      "description": "Immutable real-time modification and tamper alert feed synced to the owner's phone."
-    },
-    "/workspaces/{userId}/coffeeOrders/{orderId}": {
-      "schema": {
-        "$ref": "#/entities/CoffeeOrder"
-      },
-      "description": "Dedicated coffee bar preparation queue scoped to the shop workspace."
-    },
-    "/workspaces/{userId}/waitlist/{entryId}": {
-      "schema": {
-        "$ref": "#/entities/WaitlistEntry"
-      },
-      "description": "Active waiting list entries for customers awaiting a free console."
-    },
-    "/workspaces/{userId}/customers/{customerId}": {
-      "schema": {
-        "$ref": "#/entities/CustomerRecord"
-      },
-      "description": "PII-isolated regular customers and loyalty progress scoped to the shop workspace."
-    },
-    "/workspaces/{userId}/expenses/{expenseId}": {
-      "schema": {
-        "$ref": "#/entities/ExpenseRecord"
-      },
-      "description": "Immutable operating expenses ledger for cashbox and profit tracking."
-    },
-    "/workspaces/{userId}/shiftClosings/{shiftId}": {
-      "schema": {
-        "$ref": "#/entities/ShiftClosingRecord"
-      },
-      "description": "Immutable shift handover and end-of-day cash drawer closing records."
-    },
-    "/workspaces/{userId}/tournaments/{tournamentId}": {
-      "schema": {
-        "$ref": "#/entities/TournamentRecord"
-      },
-      "description": "FIFA knockout tournament brackets (4 or 8 players) scoped to the shop workspace."
-    },
-    "/workspaces/{userId}/creditLedger/{entryId}": {
-      "schema": {
-        "$ref": "#/entities/CreditLedgerEntry"
-      },
-      "description": "Immutable customer credit account movements including unpaid play charges, manual credits, and confirmed parent deposits."
-    },
-    "/workspaces/{userId}/buffetPrices/{itemId}": {
-      "schema": {
-        "$ref": "#/entities/BuffetPriceOverride"
-      },
-      "description": "Custom buffet and cafe menu item price overrides synced in real time across devices."
-    },
-    "/workspaces/{userId}/dailyRevenue/{dateKey}": {
-      "schema": {
-        "$ref": "#/entities/DailyRevenueOverride"
-      },
-      "description": "Daily per-device revenue reconciliation overrides and manual profit entries synced across devices."
+    "/customers/{customerId}/revisions/{revisionId}": {
+      "schema": { "$ref": "#/entities/Revision" },
+      "description": "Append-only correction and reversal audit history scoped under each customer."
     },
     "/shared_debtors/{debtorId}": {
-      "schema": {
-        "$ref": "#/entities/SharedDebtor"
-      },
-      "description": "Shared debtor ledger synced bidirectionally between MRFIFA GAME and the standalone debtor ledger app."
+      "schema": { "$ref": "#/entities/SharedDebtor" },
+      "description": "Shared real-time two-way debtors collection synchronized between Debtbook and MRFIFA GAME."
     },
     "/shared_ai_events/{eventId}": {
-      "schema": {
-        "$ref": "#/entities/SharedAiEvent"
-      },
-      "description": "Shared cross-app AI events stream linking MRFIFA GAME and the standalone debtor ledger app."
+      "schema": { "$ref": "#/entities/SharedAiEvent" },
+      "description": "Append-only shared AI event bus between Debtbook and MRFIFA GAME."
+    },
+    "/ai_context/{userId}": {
+      "schema": { "$ref": "#/entities/SharedAiContext" },
+      "description": "Shared AI context summary document keyed by the owner Firebase Auth UID."
     }
   }
 }

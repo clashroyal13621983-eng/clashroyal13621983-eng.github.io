@@ -1,545 +1,730 @@
 import 'dotenv/config';
 import express from 'express';
-import type { Request, Response } from 'express';
-import path from 'node:path';
-import fs from 'node:fs';
-import { fileURLToPath } from 'node:url';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth } from 'firebase-admin/auth';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
-const IS_PROD = process.env.NODE_ENV === 'production';
-const GEMINI_MODEL = 'gemini-helium';
-const MAX_AMOUNT = 500_000_000;
+const PORT = Number(process.env.PORT || 3000);
+const isProduction = process.env.NODE_ENV === 'production';
 
-interface RateBucket {
-  count: number;
-  resetAt: number;
+const CHAT_MODEL = 'gemini-helium';
+const TRANSCRIBE_MODEL = 'gemini-3.5-transcribe';
+const TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+
+const MAX_AUDIO_BASE64_LEN = 11_000_000; // ~8MB binary audio cap
+
+const ALLOWED_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/wav',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/aac',
+  'audio/flac',
+]);
+
+// Module-scope Gemini clients (audio/TTS requires v1beta on SDK >= 2.x/3.x)
+function getApiKey(): string | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
+  return apiKey;
 }
 
-const rateBuckets = new Map<string, RateBucket>();
-const RATE_WINDOW_MS = 60_000;
-const RATE_MAX_REQUESTS = 20;
+const initialKey = getApiKey();
+const sharedAi = initialKey
+  ? new GoogleGenAI({
+      apiKey: initialKey,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    })
+  : null;
 
-function checkRateLimit(clientKey: string): boolean {
-  const now = Date.now();
-  if (rateBuckets.size > 500) {
-    for (const [key, bucket] of rateBuckets.entries()) {
-      if (bucket.resetAt <= now) rateBuckets.delete(key);
-    }
+const sharedAudioAi = initialKey
+  ? new GoogleGenAI({
+      apiKey: initialKey,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    })
+  : null;
+
+function getAiClients(): { ai: GoogleGenAI; audioAi: GoogleGenAI } | null {
+  if (sharedAi && sharedAudioAi) {
+    return { ai: sharedAi, audioAi: sharedAudioAi };
   }
-  const existing = rateBuckets.get(clientKey);
-  if (!existing || existing.resetAt <= now) {
-    rateBuckets.set(clientKey, { count: 1, resetAt: now + RATE_WINDOW_MS });
-    return true;
-  }
-  if (existing.count >= RATE_MAX_REQUESTS) {
-    return false;
-  }
-  existing.count += 1;
-  return true;
-}
-
-function getConfiguredGeminiKey(): string {
-  const raw = String(process.env.GEMINI_API_KEY || '').trim();
-  if (!raw || raw === 'MY_GEMINI_API_KEY') return '';
-  return raw;
-}
-
-interface DebtorSnapshotItem {
-  id: string;
-  firstName: string;
-  lastName: string;
-  amount: number;
-  originalAmount: number;
-  stationNumber: number;
-  jalaliDate: string;
-  status: string;
-  note: string;
-  isOverdue: boolean;
-}
-
-interface TodayRevenueInput {
-  jalaliDate: string;
-  total: number;
-  cash: number;
-  pos: number;
-  cardToCard: number;
-  debt: number;
-  transactionsCount: number;
-  expensesToday: number;
-  dailyConsoleCost: number;
-  netProfit: number;
-  manualProfitOverride: number | null;
-  activeStationsCount: number;
-  todayDebtorsCount: number;
-}
-
-interface ProposedActionOutput {
-  kind: 'add_debt' | 'edit_debt' | 'settle_debt';
-  debtorId?: string;
-  firstName: string;
-  lastName: string;
-  amount: number;
-  previousAmount?: number;
-  paymentMethod?: 'cash' | 'pos' | 'card_to_card';
-  note: string;
-  reason: string;
-}
-
-function clampMoney(value: unknown): number {
-  const n = Math.round(Number(value) || 0);
-  if (!Number.isFinite(n)) return 0;
-  return Math.max(0, Math.min(MAX_AMOUNT, n));
-}
-
-function cleanText(value: unknown, maxLen: number): string {
-  return String(value ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').trim().slice(0, maxLen);
-}
-
-function sanitizeDebtorList(raw: unknown): DebtorSnapshotItem[] {
-  if (!Array.isArray(raw)) return [];
-  const out: DebtorSnapshotItem[] = [];
-  for (const item of raw.slice(0, 150)) {
-    if (!item || typeof item !== 'object') continue;
-    const d = item as Record<string, unknown>;
-    const id = cleanText(d.id, 100);
-    const firstName = cleanText(d.firstName, 60);
-    if (!id && !firstName) continue;
-    out.push({
-      id,
-      firstName: firstName || 'مشتری',
-      lastName: cleanText(d.lastName, 60),
-      amount: clampMoney(d.amount),
-      originalAmount: clampMoney(d.originalAmount ?? d.amount),
-      stationNumber: Math.max(0, Math.min(4, Math.round(Number(d.stationNumber) || 0))),
-      jalaliDate: cleanText(d.jalaliDate, 16),
-      status: d.status === 'paid' || d.status === 'partial' ? d.status : 'unpaid',
-      note: cleanText(d.note, 100),
-      isOverdue: Boolean(d.isOverdue),
-    });
-  }
-  return out;
-}
-
-function sanitizeRevenue(raw: unknown): TodayRevenueInput {
-  const r = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-  const rawNet = Math.round(Number(r.netProfit) || 0);
-  const netProfit = Number.isFinite(rawNet)
-    ? Math.max(-MAX_AMOUNT, Math.min(MAX_AMOUNT, rawNet))
-    : 0;
-  const rawManual = r.manualProfitOverride;
-  const manualProfitOverride =
-    rawManual === null || rawManual === undefined || rawManual === ''
-      ? null
-      : Number.isFinite(Number(rawManual))
-        ? Math.max(-MAX_AMOUNT, Math.min(MAX_AMOUNT, Math.round(Number(rawManual))))
-        : null;
+  const key = getApiKey();
+  if (!key) return null;
   return {
-    jalaliDate: cleanText(r.jalaliDate, 16),
-    total: clampMoney(r.total),
-    cash: clampMoney(r.cash),
-    pos: clampMoney(r.pos),
-    cardToCard: clampMoney(r.cardToCard),
-    debt: clampMoney(r.debt),
-    transactionsCount: Math.max(0, Math.min(10000, Math.floor(Number(r.transactionsCount) || 0))),
-    expensesToday: clampMoney(r.expensesToday),
-    dailyConsoleCost: clampMoney(r.dailyConsoleCost),
-    netProfit,
-    manualProfitOverride,
-    activeStationsCount: Math.max(0, Math.min(4, Math.floor(Number(r.activeStationsCount) || 0))),
-    todayDebtorsCount: Math.max(0, Math.min(1000, Math.floor(Number(r.todayDebtorsCount) || 0))),
+    ai: new GoogleGenAI({
+      apiKey: key,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    }),
+    audioAi: new GoogleGenAI({
+      apiKey: key,
+      apiVersion: 'v1beta',
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+    }),
   };
 }
 
-function sanitizeRecentEvents(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  for (const item of raw.slice(0, 12)) {
-    if (!item || typeof item !== 'object') continue;
-    const e = item as Record<string, unknown>;
-    const src = e.sourceProgram === 'debtor_ledger' ? 'دفتر بدهکاران' : 'MRFIFA';
-    const type = cleanText(e.type, 50);
-    const summary = cleanText(e.summary, 140);
-    if (type || summary) {
-      out.push(`[${src}] ${type}${summary ? `: ${summary}` : ''}`);
-    }
-  }
-  return out;
+function safeClip(value: unknown, max: number): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, max);
 }
 
-function sanitizeProposedAction(
-  raw: unknown,
-  debtors: DebtorSnapshotItem[],
-): ProposedActionOutput | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const a = raw as Record<string, unknown>;
-  const kind =
-    a.kind === 'add_debt' || a.kind === 'edit_debt' || a.kind === 'settle_debt'
-      ? a.kind
-      : null;
-  if (!kind) return null;
-
-  const amount = clampMoney(a.amount);
-  let firstName = cleanText(a.firstName, 60);
-  let lastName = cleanText(a.lastName, 60);
-  const rawId = cleanText(a.debtorId, 100);
-
-  if (kind === 'settle_debt' || kind === 'edit_debt') {
-    const pool = kind === 'settle_debt' ? debtors.filter((d) => d.status !== 'paid') : debtors;
-    const targetFull = `${firstName} ${lastName}`.trim();
-    let matched: DebtorSnapshotItem | undefined;
-    if (rawId) {
-      matched = pool.find((d) => d.id === rawId);
-    }
-    if (!matched && targetFull.length > 0) {
-      const exactMatches = pool.filter(
-        (d) => `${d.firstName} ${d.lastName}`.trim() === targetFull,
-      );
-      if (exactMatches.length === 1) {
-        matched = exactMatches[0];
-      } else if (exactMatches.length === 0) {
-        const partialMatches = pool.filter((d) => {
-          const full = `${d.firstName} ${d.lastName}`.trim();
-          return full.includes(targetFull) || (lastName.length > 0 && d.firstName === firstName && d.lastName === lastName);
-        });
-        if (partialMatches.length === 1) {
-          matched = partialMatches[0];
-        }
-      }
-    }
-    if (!matched) {
-      return null;
-    }
-    firstName = matched.firstName;
-    lastName = matched.lastName;
-    if (kind === 'edit_debt') {
-      if (amount < 0) return null;
-      return {
-        kind: 'edit_debt',
-        debtorId: matched.id,
-        firstName,
-        lastName,
-        amount,
-        previousAmount: matched.amount,
-        note: cleanText(a.note, 120) || matched.note || 'ویرایش با تأیید مدیر از دستیار هوش مصنوعی',
-        reason: cleanText(a.reason, 180) || 'پیشنهاد ویرایش مبلغ بدهی در دفتر مشترک',
-      };
-    }
-    const finalSettleAmount = amount > 0 ? Math.min(amount, matched.amount) : matched.amount;
-    if (finalSettleAmount <= 0) return null;
-    const paymentMethod =
-      a.paymentMethod === 'pos' || a.paymentMethod === 'card_to_card'
-        ? a.paymentMethod
-        : 'cash';
-    return {
-      kind: 'settle_debt',
-      debtorId: matched.id,
-      firstName,
-      lastName,
-      amount: finalSettleAmount,
-      previousAmount: matched.amount,
-      paymentMethod,
-      note: cleanText(a.note, 120) || 'تسویه با تأیید مدیر از دستیار هوش مصنوعی',
-      reason: cleanText(a.reason, 180) || 'پیشنهاد تسویه بدهی مشتری',
-    };
-  }
-
-  if (!firstName || amount <= 0) return null;
-  return {
-    kind: 'add_debt',
-    firstName,
-    lastName,
-    amount,
-    note: cleanText(a.note, 120) || 'ثبت بدهی با تأیید مدیر از دستیار هوش مصنوعی',
-    reason: cleanText(a.reason, 180) || 'پیشنهاد ثبت بدهی جدید در دفتر مشترک',
-  };
+interface ChatTurn {
+  role: 'user' | 'assistant';
+  text: string;
 }
 
-const RESPONSE_SCHEMA = {
+function buildQaSystemInstruction(
+  appId: 'debtors' | 'mrfifa',
+  shopName: string,
+  currency: string
+): string {
+  const appLabel = appId === 'mrfifa' ? 'MRFIFA' : `مدیریت بدهکاران (${shopName})`;
+  return [
+    `تو دستیار هوشمند مشترک نرم‌افزارهای «مدیریت بدهکاران» و «MRFIFA» هستی و در حال حاضر برای نرم‌افزار «${appLabel}» پاسخ می‌دهی.`,
+    `تمام پاسخ‌ها را به فارسی ساده، طبیعی، محترمانه، دقیق و کوتاه بنویس. گفتار محاوره‌ای فارسی ایران (مثل «چقد بدهی داره؟»، «کی امروز پول داده؟»، «دویست تومن بزن به حساب علی») را دقیق بفهم.`,
+    `واحد پول پیش‌فرض «${currency}» است.`,
+    `قوانین قطعی:`,
+    `۱. فقط از اعداد و اطلاعات از پیش محاسبه‌شده در JSON زیر استفاده کن. هیچ نام، مبلغ، تاریخ یا پرداختی را حدس نزن، تغییر نده یا محاسبه مجدد ذهنی انجام نده.`,
+    `۲. وضعیت اتصال منابع اطلاعات در JSON مشخص است: اکنون فقط نرم‌افزار بدهکاران متصل است (connectedSources.debtors = true) و MRFIFA هنوز متصل نیست (connectedSources.mrfifa = false). اگر کاربر درباره تعداد مراجعه‌کنندگان یا فعالیت MRFIFA پرسید، شفاف اعلام کن که MRFIFA هنوز متصل نشده و فقط زیرساخت اتصال آماده است.`,
+    `۳. اگر اطلاعات کافی برای پاسخ (مثلاً سابقه قدیمی پرداخت) موجود نیست، صریح اعلام کن.`,
+    `۴. امنیت مالی: تو هرگز اجازه حذف، ویرایش یا ثبت مستقیم در پایگاه داده را نداری. اگر کاربر درخواست ثبت بدهی جدید، ثبت پرداخت جدید یا ویرایش اطلاعات مشتری (شماره، یادداشت یا سررسید) را داشت، در فیلد proposedAction اطلاعات استخراج‌شده را دقیق برگردان و در فیلد reply بنویس که پیش‌نویس عملیات برای بررسی و تأیید صریح شما آماده شده است.`,
+    `۵. اگر کاربر درخواست حذف مشتری یا حذف بدهی/پرداخت کرد، proposedAction را null بگذار و محترمانه بگو حذف اطلاعات فقط مستقیماً توسط مدیر از داخل پرونده مشتری انجام می‌شود.`,
+    `۶. برای پرسش‌های عادی و گزارش‌ها، proposedAction را حتماً null بگذار.`,
+    `۷. فقط متن ساده و خوانا (با خطوط کوتاه و علامت «•») در reply بنویس و از نشانه‌های Markdown مثل ** یا # یا * استفاده نکن.`,
+  ].join('\n');
+}
+
+function buildSmsSystemInstruction(
+  shopName: string,
+  currency: string,
+  tone: 'friendly' | 'gentle' | 'formal'
+): string {
+  const toneGuide =
+    tone === 'friendly'
+      ? 'لحن دوستانه، صمیمی و محترمانه مناسب مشتری همیشگی مغازه محلی.'
+      : tone === 'formal'
+        ? 'لحن رسمی، کوتاه، شفاف و محترمانه.'
+        : 'لحن بسیار ملایم و غیرتند صرفاً برای یادآوری آرام بدهی.';
+
+  return [
+    `تو یک نویسنده متن پیامک محترمانه فارسی برای مغازه «${shopName}» هستی.`,
+    toneGuide,
+    `قوانین قطعی:`,
+    `۱. فقط متن نهایی پیامک را برگردان (بدون هیچ توضیح اضافه، بدون علامت نقل قول، بدون Markdown).`,
+    `۲. حتماً نام دقیق مشتری و مبلغ دقیق بدهی به ${currency} را عیناً از اطلاعات ارائه‌شده در متن بیاور.`,
+    `۳. اگر تاریخ سررسید شمسی موجود بود، می‌توانی محترمانه به آن اشاره کنی.`,
+    `۴. متن کوتاه، خوانا و مناسب پیامک واقعی (حدود ۳ تا ۵ خط) باشد.`,
+  ].join('\n');
+}
+
+const QA_RESPONSE_SCHEMA = {
   type: 'object',
   properties: {
-    answer: {
+    reply: {
       type: 'string',
-      description: 'پاسخ کامل، دقیق، کوتاه و راست‌چین به زبان فارسی برای مدیر گیم‌نت.',
+      description: 'پاسخ فارسی ساده و دقیق بدون Markdown.',
     },
     proposedAction: {
-      type: ['object', 'null'],
-      description: 'فقط زمانی مقدار بگیرد که مدیر صریحاً درخواست ثبت بدهی جدید، ویرایش مبلغ بدهی، یا تسویه بدهی یک شخص مشخص را داده باشد. در سوالات تحلیلی یا آماری null برگردان.',
+      type: 'object',
+      nullable: true,
+      description:
+        'فقط وقتی کاربر صریحاً دستور ثبت بدهی، ثبت پرداخت یا ویرایش مشخصات مشتری داده پر شود؛ در غیر این صورت null.',
       properties: {
-        kind: { type: 'string', enum: ['add_debt', 'edit_debt', 'settle_debt'] },
-        debtorId: { type: 'string' },
-        firstName: { type: 'string' },
-        lastName: { type: 'string' },
-        amount: { type: 'number' },
-        paymentMethod: { type: 'string', enum: ['cash', 'pos', 'card_to_card'] },
-        note: { type: 'string' },
-        reason: { type: 'string' },
-      },
-      required: ['kind', 'firstName', 'amount'],
-    },
-  },
-  required: ['answer'],
-};
-
-const app = express();
-app.disable('x-powered-by');
-app.set('trust proxy', 1);
-app.use(express.json({ limit: '160kb' }));
-
-app.get('/api/ai/health', (_req: Request, res: Response) => {
-  res.json({
-    configured: Boolean(getConfiguredGeminiKey()),
-    model: GEMINI_MODEL,
-  });
-});
-
-app.post('/api/ai/analyze', async (req: Request, res: Response) => {
-  const clientIp = String(req.ip || req.socket.remoteAddress || 'local');
-  if (!checkRateLimit(clientIp)) {
-    res.status(429).json({
-      error: 'تعداد درخواست‌ها بیش از حد مجاز است. لطفاً یک دقیقه صبر کرده و دوباره تلاش کنید.',
-    });
-    return;
-  }
-
-  const origin = req.headers.origin;
-  if (typeof origin === 'string' && origin.length > 0) {
-    try {
-      const originHost = new URL(origin).host;
-      const reqHost = String(req.headers.host || '');
-      const allowedLocal =
-        originHost.startsWith('localhost') ||
-        originHost.startsWith('127.0.0.1') ||
-        originHost.endsWith('.run.app');
-      if (reqHost && originHost !== reqHost && !allowedLocal) {
-        res.status(403).json({ error: 'درخواست از مبدا غیرمجاز مسدود شد.' });
-        return;
-      }
-    } catch {
-      res.status(403).json({ error: 'مبدا درخواست نامعتبر است.' });
-      return;
-    }
-  }
-
-  const apiKey = getConfiguredGeminiKey();
-  if (!apiKey) {
-    res.status(503).json({
-      error:
-        'کلید Gemini API هنوز در بخش Secrets برنامه تنظیم نشده است. لطفاً مقدار GEMINI_API_KEY را در Settings > Secrets قرار دهید و دوباره تلاش کنید.',
-    });
-    return;
-  }
-
-  const body = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
-  const question = cleanText(body.question, 1200);
-  if (!question) {
-    res.status(400).json({ error: 'لطفاً سؤال یا دستور مالی خود را وارد کنید.' });
-    return;
-  }
-
-  const debtors = sanitizeDebtorList(body.debtors);
-  const activeDebtors = debtors.filter((d) => d.status !== 'paid' && d.amount > 0);
-  const paidDebtors = debtors.filter((d) => d.status === 'paid' || d.amount === 0);
-  const overdueDebtors = activeDebtors.filter((d) => d.isOverdue);
-  const totalDebt = activeDebtors.reduce((sum, d) => sum + d.amount, 0);
-  const largestDebtor = activeDebtors.reduce<DebtorSnapshotItem | null>(
-    (best, cur) => (!best || cur.amount > best.amount ? cur : best),
-    null,
-  );
-  const todayRevenue = sanitizeRevenue(body.todayRevenue);
-  const recentEvents = sanitizeRecentEvents(body.recentEvents);
-
-  const todayDebtorsNames = debtors
-    .filter((d) => todayRevenue.jalaliDate && d.jalaliDate === todayRevenue.jalaliDate)
-    .slice(0, 30)
-    .map((d) => ({
-      name: `${d.firstName} ${d.lastName}`.trim(),
-      amountToman: d.amount,
-      status: d.status,
-    }));
-
-  const computedSummary = {
-    todayJalaliDate: todayRevenue.jalaliDate || 'نامشخص',
-    activeDebtorsCount: activeDebtors.length,
-    paidDebtorsCount: paidDebtors.length,
-    overdueDebtorsCount: overdueDebtors.length,
-    totalActiveDebtToman: totalDebt,
-    todayDebtorsList: todayDebtorsNames,
-    largestDebtor: largestDebtor
-      ? {
-          id: largestDebtor.id,
-          name: `${largestDebtor.firstName} ${largestDebtor.lastName}`.trim(),
-          amountToman: largestDebtor.amount,
-          jalaliDate: largestDebtor.jalaliDate,
-        }
-      : null,
-    todayRevenue,
-  };
-
-  const debtorsLines = activeDebtors.slice(0, 80).map((d) => ({
-    id: d.id,
-    name: `${d.firstName} ${d.lastName}`.trim(),
-    amount: d.amount,
-    originalAmount: d.originalAmount,
-    date: d.jalaliDate,
-    status: d.status,
-    overdue: d.isOverdue,
-    note: d.note,
-  }));
-
-  const systemInstruction = [
-    'تو «دستیار مالی هوشمند MRFIFA GAME» هستی که به دفتر مشترک «دفتر بدهکاران مغازه» (shared_debtors) متصل است.',
-    'همیشه فقط به زبان فارسی روان، محترمانه، دقیق و راست‌چین پاسخ بده.',
-    'همه مبالغ به تومان هستند و باید با جداکننده سه‌رقمی نمایش داده شوند (مثال: 50,000 تومان).',
-    'فقط از داده‌های واقعی ارائه شده (درآمد نقدی/پوز/کارت‌به‌کارت، هزینه‌ها، سود خالص امروز، بدهکاران امروز و بدهکاران تسویه‌نشده) استفاده کن و هرگز عدد یا نام مشتری را حدس نزن یا اختراع نکن.',
-    'اگر مدیر صریحاً دستور «اضافه کردن/ثبت بدهی» (`add_debt`)، «ویرایش/تغییر مبلغ بدهی» (`edit_debt`) یا «تسویه/صفر کردن بدهی» (`settle_debt`) یک شخص مشخص را داد، فیلد proposedAction را با جزئیات دقیق پر کن و در answer بنویس که پیش از ثبت نهایی در دفتر مشترک، منتظر تأیید مدیر هستی.',
-    'برای ویرایش یا تسویه بدهی، حتماً id دقیق بدهکار را از فهرست بدهکاران انتخاب کن. اگر نام بدهکار مبهم بود یا پیدا نشد، proposedAction را null بگذار و در پاسخ فارسی توضیح بده.',
-    'برای سوالات تحلیلی، آماری یا خلاصه امروز، proposedAction را حتماً null بگذار.',
-    'در متن پاسخ از تگ HTML یا مارک‌داون پیچیده استفاده نکن؛ فقط پاراگراف ساده یا خط‌تیره کوتاه.',
-  ].join('\n');
-
-  const inputPrompt = [
-    `سؤال یا دستور مدیر:\n${question}`,
-    `\nخلاصه محاسبه‌شده فعلی:\n${JSON.stringify(computedSummary)}`,
-    `\nلیست بدهکاران فعال (حداکثر ۸۰ نفر):\n${JSON.stringify(debtorsLines)}`,
-    recentEvents.length > 0
-      ? `\nآخرین رویدادهای همگام‌سازی بین MRFIFA و دفتر بدهکاران:\n${recentEvents.join('\n')}`
-      : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
-
-  try {
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
+        actionType: {
+          type: 'string',
+          enum: ['add_debt', 'add_payment', 'update_customer'],
+        },
+        customerName: {
+          type: 'string',
+          description: 'نام دقیق مشتری مطابق لیست مشتریان یا گفته کاربر.',
+        },
+        amount: {
+          type: 'number',
+          description: 'مبلغ عددی دقیق (مثلاً ۲۰۰ هزار تومان = 200000).',
+        },
+        paymentMethod: {
+          type: 'string',
+          enum: ['cash', 'card_to_card', 'pos'],
+          description: 'روش پرداخت اگر ذکر شده (نقدی=cash، کارت به کارت=card_to_card، پوز=pos).',
+        },
+        description: {
+          type: 'string',
+          description: 'توضیح یا دلیل کوتاه بدهی/پرداخت.',
+        },
+        phone: {
+          type: 'string',
+          description: 'شماره تماس جدید در حالت update_customer.',
+        },
+        notes: {
+          type: 'string',
+          description: 'یادداشت جدید در حالت update_customer.',
         },
       },
-    });
+      required: ['actionType', 'customerName'],
+    },
+  },
+  required: ['reply'],
+};
 
-    const interaction = await ai.interactions.create({
-      model: GEMINI_MODEL,
-      system_instruction: systemInstruction,
-      input: inputPrompt,
-      generation_config: {
-        thinking_level: 'low',
-      },
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: RESPONSE_SCHEMA,
-      },
-      store: false,
-    });
+function sanitizeProposedAction(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const actionType = obj.actionType;
+  if (actionType !== 'add_debt' && actionType !== 'add_payment' && actionType !== 'update_customer') {
+    return null;
+  }
+  const customerName = safeClip(obj.customerName, 100);
+  if (!customerName) return null;
 
-    const rawText = String(interaction.output_text || '').trim();
-    if (!rawText) {
-      res.status(502).json({
-        error: 'پاسخی از سرویس Gemini دریافت نشد. لطفاً دوباره تلاش کنید.',
-      });
-      return;
+  const result: Record<string, unknown> = { actionType, customerName };
+  if (actionType === 'add_debt' || actionType === 'add_payment') {
+    const amount = Number(obj.amount);
+    if (!Number.isFinite(amount) || amount <= 0 || amount > 1_000_000_000_000) {
+      return null;
     }
-
-    let parsedAnswer = rawText;
-    let parsedAction: ProposedActionOutput | null = null;
-    try {
-      const json = JSON.parse(rawText) as Record<string, unknown>;
-      if (typeof json.answer === 'string' && json.answer.trim()) {
-        parsedAnswer = json.answer.trim().slice(0, 4000);
-      }
-      parsedAction = sanitizeProposedAction(json.proposedAction, debtors);
-    } catch {
-      parsedAnswer = rawText.slice(0, 4000);
-    }
-
-    res.json({
-      answer: parsedAnswer,
-      proposedAction: parsedAction,
-      model: GEMINI_MODEL,
-    });
-  } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err);
-    const statusCandidate =
-      typeof err === 'object' && err !== null && 'status' in err
-        ? Number((err as { status?: unknown }).status)
-        : 0;
-    const lower = message.toLowerCase();
-
+    result.amount = Math.round(amount);
     if (
-      statusCandidate === 429 ||
-      lower.includes('429') ||
-      lower.includes('quota') ||
-      lower.includes('resource_exhausted') ||
-      lower.includes('rate limit')
+      actionType === 'add_payment' &&
+      (obj.paymentMethod === 'cash' ||
+        obj.paymentMethod === 'card_to_card' ||
+        obj.paymentMethod === 'pos')
     ) {
+      result.paymentMethod = obj.paymentMethod;
+    }
+    const description = safeClip(obj.description, 250);
+    if (description) result.description = description;
+  } else {
+    const phone = safeClip(obj.phone, 20);
+    const notes = safeClip(obj.notes, 300);
+    if (!phone && !notes) return null;
+    if (phone) result.phone = phone;
+    if (notes) result.notes = notes;
+  }
+  return result;
+}
+
+function mapGeminiErrorMessage(err: unknown): { status: number; message: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  if (raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID') || raw.includes('403')) {
+    return {
+      status: 502,
+      message:
+        'کلید سرویس هوش مصنوعی معتبر نیست. لطفاً تنظیمات کلید (Settings > Secrets) را بررسی کنید.',
+    };
+  }
+  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+    return {
+      status: 429,
+      message:
+        'سهمیه استفاده از سرویس هوش مصنوعی موقتاً تمام شده است. لطفاً کمی بعد دوباره تلاش کنید.',
+    };
+  }
+  if (raw.includes('NOT_FOUND') || raw.includes('404')) {
+    return {
+      status: 502,
+      message: 'مدل درخواستی هوش مصنوعی یا صوتی در حال حاضر در دسترس نیست.',
+    };
+  }
+  return {
+    status: 502,
+    message: 'ارتباط با دستیار هوشمند ناموفق بود. لطفاً چند لحظه بعد دوباره تلاش کنید.',
+  };
+}
+
+// Load Firebase projectId from config without JSON import attributes so both tsx and Node 22 work identically
+function loadFirebaseProjectId(): string | null {
+  try {
+    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    const raw = fs.readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw) as { projectId?: unknown };
+    const id = typeof parsed.projectId === 'string' ? parsed.projectId.trim() : '';
+    if (!id || id === 'remixed-project-id') return null;
+    return id;
+  } catch {
+    return null;
+  }
+}
+
+const firebaseProjectId = loadFirebaseProjectId();
+const adminApp = firebaseProjectId
+  ? getApps().length
+    ? getApp()
+    : initializeApp({ projectId: firebaseProjectId })
+  : null;
+const adminAuth = adminApp ? getAdminAuth(adminApp) : null;
+
+interface AuthenticatedRequest extends express.Request {
+  authUid?: string;
+}
+
+// Per-UID sliding-window in-memory rate limiter
+function createRateLimiter(maxRequests: number, windowMs: number) {
+  const buckets = new Map<string, number[]>();
+
+  // Periodically prune stale buckets to keep memory bounded
+  const cleanup = setInterval(() => {
+    const now = Date.now();
+    for (const [key, timestamps] of buckets.entries()) {
+      const fresh = timestamps.filter((t) => now - t < windowMs);
+      if (fresh.length === 0) buckets.delete(key);
+      else buckets.set(key, fresh);
+    }
+  }, Math.max(windowMs, 60_000));
+  cleanup.unref();
+
+  return (req: AuthenticatedRequest, res: express.Response, next: express.NextFunction): void => {
+    const key = req.authUid || req.ip || 'anonymous';
+    const now = Date.now();
+    const recent = (buckets.get(key) || []).filter((t) => now - t < windowMs);
+    if (recent.length >= maxRequests) {
       res.status(429).json({
-        error:
-          'سهمیه رایگان Gemini API تمام شده یا محدودیت تعداد درخواست در دقیقه فعال شده است. لطفاً کمی بعد دوباره تلاش کنید.',
+        error: 'تعداد درخواست‌های شما در این دقیقه زیاد است. لطفاً کمی صبر کنید و دوباره تلاش کنید.',
       });
       return;
     }
+    recent.push(now);
+    buckets.set(key, recent);
+    next();
+  };
+}
 
-    if (
-      statusCandidate === 401 ||
-      statusCandidate === 403 ||
-      lower.includes('api_key_invalid') ||
-      lower.includes('api key not valid') ||
-      lower.includes('permission denied') ||
-      lower.includes('unauthorized')
-    ) {
-      res.status(403).json({
-        error:
-          'کلید Gemini API نامعتبر است یا دسترسی آن محدود شده است. لطفاً مقدار GEMINI_API_KEY را در Settings > Secrets بررسی کنید.',
-      });
+const qaRateLimit = createRateLimiter(25, 60_000);
+const transcribeRateLimit = createRateLimiter(12, 60_000);
+const ttsRateLimit = createRateLimiter(25, 60_000);
+
+async function requireVerifiedAuth(
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction
+): Promise<void> {
+  if (!adminAuth) {
+    res.status(503).json({
+      error: 'پیکربندی احراز هویت سرور کامل نیست.',
+    });
+    return;
+  }
+
+  const header = req.headers.authorization || '';
+  const match = /^Bearer\s+(.+)$/i.exec(header);
+  const token = match?.[1]?.trim();
+  if (!token) {
+    res.status(401).json({
+      error: 'برای استفاده از دستیار هوشمند، ابتدا با حساب گوگل وارد شوید.',
+    });
+    return;
+  }
+
+  try {
+    // verifyIdToken without revocation check needs no IAM roles and works on all Firebase projects
+    const decoded = await adminAuth.verifyIdToken(token);
+    if (!decoded.uid) {
+      res.status(401).json({ error: 'نشست کاربری معتبر نیست.' });
       return;
     }
-
-    console.error('[AI proxy error]', statusCandidate || 'err', message.slice(0, 240));
-    res.status(502).json({
-      error:
-        'خطا در ارتباط با سرویس هوش مصنوعی Gemini. لطفاً لحظاتی دیگر دوباره تلاش کنید.',
+    if (decoded.email_verified === false) {
+      res.status(403).json({ error: 'برای استفاده از دستیار هوشمند، ایمیل حساب شما باید تأیید شده باشد.' });
+      return;
+    }
+    req.authUid = decoded.uid;
+    next();
+  } catch {
+    res.status(401).json({
+      error: 'نشست کاربری منقضی یا نامعتبر است. لطفاً دوباره وارد حساب خود شوید.',
     });
   }
-});
+}
 
-app.use('/api', (_req: Request, res: Response) => {
-  res.status(404).json({ error: 'مسیر API پیدا نشد.' });
-});
+async function createServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 1);
 
-async function startServer() {
-  if (!IS_PROD) {
+  const smallJsonParser = express.json({ limit: '512kb' });
+  const audioJsonParser = express.json({ limit: '12mb' });
+
+  app.get('/api/assistant/status', (_req, res) => {
+    const configured = Boolean(getAiClients());
+    res.json({
+      configured,
+      authRequired: Boolean(adminAuth),
+      chatModel: CHAT_MODEL,
+      transcribeModel: TRANSCRIBE_MODEL,
+      ttsModel: TTS_MODEL,
+      connectedSources: {
+        debtors: true,
+        mrfifa: false,
+      },
+    });
+  });
+
+  // Independent Persian Speech-to-Text (does not rely on browser/OS Web Speech API)
+  app.post(
+    '/api/assistant/transcribe',
+    requireVerifiedAuth,
+    transcribeRateLimit,
+    audioJsonParser,
+    async (req, res) => {
+    const clients = getAiClients();
+    if (!clients) {
+      res.status(503).json({
+        error: 'سرویس تبدیل گفتار به متن هنوز تنظیم نشده است (GEMINI_API_KEY در بخش Secrets).',
+      });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown> | undefined;
+    const audioBase64 = typeof body?.audioBase64 === 'string' ? body.audioBase64.trim() : '';
+    const rawMime = typeof body?.mimeType === 'string' ? body.mimeType.trim().toLowerCase() : '';
+    const cleanMime = rawMime.split(';')[0].trim() || 'audio/webm';
+
+    if (!audioBase64 || audioBase64.length > MAX_AUDIO_BASE64_LEN) {
+      res.status(400).json({ error: 'فایل صوتی خالی یا بیش از حد طولانی است.' });
+      return;
+    }
+    if (!ALLOWED_AUDIO_MIMES.has(cleanMime)) {
+      res.status(400).json({ error: 'فرمت فایل صوتی پشتیبانی نمی‌شود.' });
+      return;
+    }
+
+    try {
+      const interaction = await clients.audioAi.interactions.create({
+        model: TRANSCRIBE_MODEL,
+        input: [
+          {
+            type: 'audio',
+            data: audioBase64,
+            mime_type: cleanMime,
+          },
+          {
+            type: 'text',
+            text: 'این صدای فارسی ایران (fa-IR، ممکن است محاوره‌ای باشد) را دقیقاً به متن فارسی تبدیل کن. فقط متن گفته‌شده را برگردان و هیچ توضیح اضافه ننویس. اعداد و نام‌ها را دقیق بنویس.',
+          },
+        ],
+        store: false,
+      });
+
+      const text = interaction.output_text?.trim();
+      if (!text) {
+        res.status(422).json({ error: 'صدای واضحی تشخیص داده نشد. لطفاً دوباره صحبت کنید.' });
+        return;
+      }
+      res.json({ text });
+    } catch (err) {
+      console.error('Assistant transcribe error:', err);
+      const mapped = mapGeminiErrorMessage(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  // Persian Text-to-Speech (unary WAV file: 24kHz mono 16-bit)
+  app.post(
+    '/api/assistant/tts',
+    requireVerifiedAuth,
+    ttsRateLimit,
+    smallJsonParser,
+    async (req, res) => {
+    const clients = getAiClients();
+    if (!clients) {
+      res.status(503).json({
+        error: 'سرویس پخش صوتی هنوز تنظیم نشده است (GEMINI_API_KEY در بخش Secrets).',
+      });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown> | undefined;
+    const text = safeClip(body?.text, 1200);
+    if (!text) {
+      res.status(400).json({ error: 'متنی برای خواندن ارسال نشده است.' });
+      return;
+    }
+
+    try {
+      const interaction = await clients.audioAi.interactions.create({
+        model: TTS_MODEL,
+        input: [
+          {
+            type: 'text',
+            text,
+            annotations: [
+              {
+                type: 'speech_metadata',
+                style: 'Clear, natural, warm Iranian Persian assistant voice',
+              },
+            ],
+          },
+        ],
+        response_format: { type: 'audio' },
+        generation_config: {
+          speech_config: [
+            {
+              voice: 'Kore',
+            },
+          ],
+        },
+        store: false,
+      });
+
+      const audio = interaction.output_audio;
+      if (!audio?.data) {
+        res.status(502).json({ error: 'تولید صدای فارسی انجام نشد.' });
+        return;
+      }
+      res.json({
+        audioBase64: audio.data,
+        mimeType: audio.mime_type || 'audio/wav',
+      });
+    } catch (err) {
+      console.error('Assistant TTS error:', err);
+      const mapped = mapGeminiErrorMessage(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  // Shared Multi-App Assistant Endpoint (Debtors connected; MRFIFA adapter reserved)
+  app.post(
+    '/api/assistant',
+    requireVerifiedAuth,
+    qaRateLimit,
+    smallJsonParser,
+    async (req, res) => {
+    const clients = getAiClients();
+    if (!clients) {
+      res.status(503).json({
+        error:
+          'سرویس هوش مصنوعی (GEMINI_API_KEY) هنوز روی سرور تنظیم نشده است. می‌توانید پس از ثبت کلید در بخش Secrets از دستیار هوشمند استفاده کنید.',
+      });
+      return;
+    }
+
+    const body = req.body as Record<string, unknown> | undefined;
+    if (!body || typeof body !== 'object') {
+      res.status(400).json({ error: 'درخواست نامعتبر است.' });
+      return;
+    }
+
+    const appId: 'debtors' | 'mrfifa' = body.appId === 'mrfifa' ? 'mrfifa' : 'debtors';
+    const mode = body.mode === 'sms' ? 'sms' : 'qa';
+    const shopName = safeClip(body.shopName, 100) || 'بدهکاران mrfifa';
+    const shopPhone = safeClip(body.shopPhone, 24);
+    const currency = body.currency === 'ریال' ? 'ریال' : 'تومان';
+
+    try {
+      if (mode === 'sms') {
+        const customer = body.customer as Record<string, unknown> | undefined;
+        if (!customer || typeof customer !== 'object') {
+          res.status(400).json({ error: 'اطلاعات مشتری برای نگارش پیامک ارسال نشده است.' });
+          return;
+        }
+        const toneRaw = safeClip(body.tone, 20);
+        const tone: 'friendly' | 'gentle' | 'formal' =
+          toneRaw === 'friendly' || toneRaw === 'formal' ? toneRaw : 'gentle';
+
+        const smsContext = {
+          shopName,
+          shopPhone: shopPhone || undefined,
+          currency,
+          customerName: safeClip(customer.name, 100),
+          remainingBalanceFormatted: safeClip(customer.remainingFormatted, 80),
+          totalDebtFormatted: safeClip(customer.totalDebtFormatted, 80),
+          totalPaidFormatted: safeClip(customer.totalPaidFormatted, 80),
+          dueDateJalali: safeClip(customer.dueDateJalali, 40) || undefined,
+          isOverdue: Boolean(customer.isOverdue),
+          hasNeverPaid: Boolean(customer.hasNeverPaid),
+          daysSinceOldestDebt:
+            typeof customer.daysSinceOldestDebt === 'number'
+              ? customer.daysSinceOldestDebt
+              : null,
+        };
+
+        const interaction = await clients.ai.interactions.create({
+          model: CHAT_MODEL,
+          system_instruction: buildSmsSystemInstruction(shopName, currency, tone),
+          input: `بر اساس اطلاعات زیر یک متن پیامک یادآوری بدهی بنویس:\n${JSON.stringify(smsContext)}`,
+          generation_config: { thinking_level: 'minimal' },
+          store: false,
+        });
+
+        const text = interaction.output_text?.trim();
+        if (!text) {
+          res.status(502).json({ error: 'پاسخ خالی از سرویس هوش مصنوعی دریافت شد.' });
+          return;
+        }
+        res.json({ text });
+        return;
+      }
+
+      // Shared Read + Action-Proposal Mode
+      const question = safeClip(body.question, 600);
+      if (!question) {
+        res.status(400).json({ error: 'لطفاً سؤال خود را وارد کنید.' });
+        return;
+      }
+
+      const contextJson = JSON.stringify(body.context ?? {});
+      if (contextJson.length > 220_000) {
+        res.status(413).json({ error: 'حجم اطلاعات ارسالی بیش از حد مجاز است.' });
+        return;
+      }
+
+      const rawHistory = Array.isArray(body.history) ? body.history : [];
+      const history: ChatTurn[] = rawHistory
+        .slice(-6)
+        .map((item): ChatTurn => {
+          const rec = item as Record<string, unknown>;
+          return {
+            role: rec?.role === 'assistant' ? 'assistant' : 'user',
+            text: safeClip(rec?.text, 800),
+          };
+        })
+        .filter((h) => h.text.length > 0);
+
+      const historyText =
+        history.length > 0
+          ? `گفتگوی قبلی:\n${history
+              .map((h) => `${h.role === 'user' ? 'مدیر' : 'دستیار'}: ${h.text}`)
+              .join('\n')}\n\n`
+          : '';
+
+      const prompt = [
+        `داده‌های واقعی و از پیش محاسبه‌شده نرم‌افزار (تنها منبع مجاز):`,
+        contextJson,
+        ``,
+        `${historyText}پیام جدید مدیر: ${question}`,
+      ].join('\n');
+
+      const interaction = await clients.ai.interactions.create({
+        model: CHAT_MODEL,
+        system_instruction: buildQaSystemInstruction(appId, shopName, currency),
+        input: prompt,
+        generation_config: { thinking_level: 'minimal' },
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: QA_RESPONSE_SCHEMA,
+        },
+        store: false,
+      });
+
+      const rawText = interaction.output_text?.trim();
+      if (!rawText) {
+        res.status(502).json({ error: 'پاسخی از سرویس هوش مصنوعی دریافت نشد.' });
+        return;
+      }
+
+      let parsedReply = rawText;
+      let proposedAction: Record<string, unknown> | null = null;
+      try {
+        const parsed = JSON.parse(rawText) as { reply?: unknown; proposedAction?: unknown };
+        if (typeof parsed.reply === 'string' && parsed.reply.trim()) {
+          parsedReply = parsed.reply.trim();
+        }
+        proposedAction = sanitizeProposedAction(parsed.proposedAction);
+      } catch {
+        // Fallback: keep raw text cleanly if model returned plain text
+      }
+
+      res.json({
+        text: parsedReply,
+        proposedAction,
+        connectedSources: {
+          debtors: true,
+          mrfifa: false,
+        },
+      });
+    } catch (err) {
+      console.error('Assistant API error:', err);
+      const mapped = mapGeminiErrorMessage(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  if (!isProduction) {
+    // Vite 8.3 injects /@vite/client with a WebSocket connection targeting port 24678
+    // in middlewareMode even when hmr/ws are false, which triggers runtime WebSocket errors
+    // in proxied preview iframes. Serve a clean no-WebSocket client shim preserving style
+    // injection and module hot-context compatibility.
+    app.get('/@vite/client', (_req, res) => {
+      res.type('application/javascript').send(`
+const sheetsMap = new Map();
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement('style');
+    style.setAttribute('type', 'text/css');
+    style.setAttribute('data-vite-dev-id', id);
+    style.textContent = content;
+    document.head.appendChild(style);
+    sheetsMap.set(id, style);
+  } else if (style.textContent !== content) {
+    style.textContent = content;
+  }
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    style.remove();
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  return {
+    data: {},
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== '.' && url[0] !== '/') return url;
+  const pathname = url.replace(/[?#].*$/, '');
+  const { search, hash } = new URL(url, 'http://vite.dev');
+  return pathname + '?' + queryToInject + (search ? '&' + search.slice(1) : '') + (hash || '');
+}
+export class ErrorOverlay extends HTMLElement {}
+`);
+    });
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: false,
+        watch: null,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    const distIndex = path.join(distDir, 'index.html');
-    if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
-    }
-    app.get(/.*/, (_req: Request, res: Response) => {
-      if (fs.existsSync(distIndex)) {
-        res.sendFile(distIndex);
+    app.use(express.static(distDir));
+    app.get(/^(?!\/api\/).*/, (_req, res) => {
+      const indexFile = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
       } else {
-        res.status(404).send('Build output not found. Run npm run build first.');
+        res.status(404).send('App build not found.');
       }
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`MRFIFA GAME server listening on http://0.0.0.0:${PORT}`);
+    console.log(`Server listening on http://localhost:${PORT}`);
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+void createServer();
